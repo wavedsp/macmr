@@ -3,7 +3,7 @@
 MacMR follows the pattern of MSap, the macOS port of WinSap: everything
 that does not need a window toolkit lives in portable C++ under `src/core`
 and is unit tested on any platform; the Cocoa code (`src/MacmrApp.mm`, the
-controller, with `AppShared`, `AppViews.mm` and `AppPdf.mm`) only binds it to
+controller, with `AppShared`, `AppViews.mm`, `AppPdf.mm` and `AppEpub.mm`) only binds it to
 AppKit.
 
 ## What moved where
@@ -13,8 +13,11 @@ AppKit.
 | `document.cpp` - MD4C to RTF, headings, links | `core/MdDocument.cpp`, same renderer |
 | `MultiByteToWideChar` / `WideCharToMultiByte` with `MB_ERR_INVALID_CHARS` | `FromUtf8` / `ToUtf8`, own code, throw on the same invalid input (overlong forms, surrogates, > U+10FFFF, unpaired UTF-16) |
 | ANSI code page fallback | `DecodeWindows1252`, a fixed table (see below) |
+| GB18030 (`MultiByteToWideChar(54936)`, `LooksLikeGb18030`) | `DecodeGb18030` with iconv (libiconv on macOS, glibc on Linux; `find_package(Iconv)`), same detection; U+E5E5 from A3 A0 becomes U+3000 as in WinMR |
+| WinMR's plain text half of `document.cpp` (`IsPlainText`, `ChapterRank`, `AddChapterHeadings`, `PlainTextToMarkdown`, `AddParagraphChapters`, `HardWrapped`) | `core/PlainText.cpp`, the same code on `std::u16string`, with ASCII-only stand-ins for `towlower`/`iswalnum` |
+| `RenderMarkdown(..., plainText)` and the renderer's `SoftBreak` | `RenderOptions::plainText`, set by `core::Refresh` and printing for `.txt` files |
 | `std::wstring` (UTF-16 on Windows) | `std::u16string` - `wchar_t` is 32 bit on macOS and Linux. Offsets are UTF-16 code units, which is what `NSString` and `NSRange` count |
-| Settings read/write in `main.cpp` | `core/Settings.cpp`, same INI format and keys, section `[MacMR]` |
+| Settings read/write in `main.cpp` | `core/Settings.cpp`, same INI format, section `[MacMR]` for the session and `[History]` for per-document records (WinMR's `DocumentRecord`, `Remember`, `ApplyRecord`) |
 | Tab list, 20-tab limit, refused list, stamps, `LoadCurrent` refresh rules, session keys, link classification, outline nesting, tab/toolbar geometry, minimum width | `core/TabModel.cpp`, all tested |
 | RichEdit control | `NSTextView` (read-only, TextKit 1) fed with `-[NSAttributedString initWithRTF:documentAttributes:]` |
 | TreeView contents | `NSOutlineView` |
@@ -30,6 +33,18 @@ AppKit.
 | Inline pictures (`pictures.cpp`: WIC decode, `\pict` embedded in the RTF) | `NSTextAttachment` on the renderer's U+FFFC placeholder, `NSImage` cached by path, size and time |
 | `PrintDlgW` + `EM_FORMATRANGE` | `NSPrintOperation` on an offscreen `MmrPrintView` (an `NSTextView` with its own page footer); Save as PDF is in the print panel |
 | PDF viewing (PDFium rendering pages to bitmaps) | `MmrPdfReader` (`PdfReader.mm`) on PDFKit's `PDFView`: continuous pages, `autoScales` for fit width, `scaleFactor` for the text-size zoom, `PDFViewPageChangedNotification` for "Page n of N"; outline flattened for the sidebar, `PDFThumbnailView` for pages, `findString:` asynchronous search, `displayMode`/`displaysAsBook` for layouts, page `rotation`, a `PDFPage` subclass for dark pages, `unlockWithPassword:`, `printOperationForPrintInfo:`; the PDF commands are a controller category in `AppPdf.mm`; tab, session, zoom steps, rotation and page parsing in `core/TabModel.cpp` (`IsPdfFile`, `PdfStatus`, `StepPdfZoom`, `NormalRotation`, `PdfEntryAt`, `ParsePageNumber`) |
+| WinMR's `dictionary.cpp` (CC-CEDICT parsing, English and Chinese lookups, `TranslateAt`, `TranslateText`) | `core/Dictionary.cpp`, the same code on `std::u16string` with its own UTF-8 decoder (malformed bytes become U+FFFD) and C++17 stand-ins for `std::bit_width` and `erase_if`; U+2028/U+2029 (NSTextView's line separators) count as spaces |
+| WinMR's `translatepopup.cpp` (`WS_EX_NOACTIVATE` popup, GDI painting) | `MmrTranslatePopup` (`TranslatePopup.mm`): a borderless non-activating `NSPanel` that ignores the mouse, a child of the main window, drawn with `NSAttributedString` in the same layout and theme colours |
+| WinMR's hover timer, popup timer, `ReaderMenu` and worker-thread load in `main.cpp` | `MmrTranslator` (`Translator.mm`): an `NSTrackingArea` for mouse moves, `NSTimer`s (0.5 s rest, 0.1 s watch), a local event monitor for click / key / wheel / Esc, `NSLayoutManager` for the character under the mouse and the word's rectangle, the reader's `menuForEvent:`, and a `dispatch_group` on a global queue for the load (the menu waits on it, as `WaitDictionary` does) |
+| `cedict_ts.u8` / `jieba_dict.txt` next to `WinMR.exe` (`get-dependencies.ps1`) | `cmake/Dictionary.cmake` downloads the same pinned files at configure time; they ship in `MacMR.app/Contents/Resources` |
+| WinMR's `epub.cpp` (zip reading with zlib's `inflate`, OPF/nav/NCX, XHTML to Markdown, contents fill-in, DRM and size checks) | `core/Epub.cpp` (package, contents, `Read`), split like the user prefers into `core/EpubArchive.cpp` (ZIP and inflate budget), `core/EpubStyles.cpp` (CSS fonts) and `core/EpubConverter.cpp` (XHTML to Markdown) behind the private `core/EpubInternal.h`; the same code on `std::u16string`, with the macOS system zlib (`find_package(ZLIB)`); `#epub-N` anchors and `epub-picture:N` targets kept |
+| `EnumFontFamilies` for the book's `font-family` names | an `epub::FontCheck` callback injected by the app (`BookFontCheck` in `AppEpub.mm`, a case-insensitive lookup in `NSFontManager`'s families) so the core stays OS-free; `TextFonts.cpp` maps Chinese and Windows names (楷体, 宋体, SimSun, ...) to Mac families (Kaiti SC, Songti SC, ...) |
+| `TextFonts` / `FontRun` and `\f` runs in the RichEdit RTF | `core/TextFonts.cpp` and `RenderOptions` font runs; the reader's fonts are `\f0`/`\f1`, a book's start at `\f2` (Cocoa's RTF reader takes family names) |
+| `PictureEmTitle` (`em:WxH` pictures) | `ParseEmTitle`; the attachment is sized to W × H em of the text size (`emPoints`), a side of 0 keeping the aspect ratio |
+| Picture sources (`epub-picture:N` from the archive) | `pictureFor:path:book:` in `AppEpub.mm` decodes the in-memory bytes with `NSImage`, cached by file, size, time and index |
+| Book tabs in `main.cpp` (contents from `Book::contents`, first fold, `#epub-N` jumps, Edit muted) | `core/TabBook.cpp` (`UseBook`, `ApplyContents`, `ParentSlugs`, `BookLinkPosition`) and the `MmrController (Epub)` category in `AppEpub.mm` |
+| Contents menu Expand All / Collapse All | `contentsMenu` in `AppEpub.mm`, for Markdown, EPUB and PDF outlines |
+| `WinMR-convert` (`convert.cpp`, WIC shrinking of pictures) | `core/Convert.cpp` and `tools/macmr-convert.cpp`; pictures are shrunk with ImageIO/CoreGraphics by the same rule (96 dpi, JPEG quality 0.9); ImageIO reads a PNG's pHYs itself, so `PngResolution` is not needed |
 | Code highlighting, emoji shortcodes, front matter | `core/Highlight.cpp`, `core/Emoji.cpp`, `core/MdDocument.cpp` - the same code as WinMDV, tested |
 | Accelerator table, `WM_KEYDOWN` | menu key equivalents, plus a local key-down monitor for Ctrl+Tab, ⌘1-9, ⌘+ and F1/F3/F5/F6 |
 | `GetWindowPlacement` / `rcNormalPosition` | the frame tracked while neither zoomed nor full screen; `Maximized` = zoomed or full screen |
@@ -96,6 +111,15 @@ underline, pointing hand).
   Windows-1252, implemented as a table in portable C++ so it is identical
   and testable everywhere (the five unassigned bytes map to C1 controls, as
   Windows' `MultiByteToWideChar` does).
+- **GB18030.** WinMR tries GB18030 only when the Windows code page is not
+  East Asian (otherwise the ANSI fallback is already Chinese). The Mac has
+  no such code page, so MacMR always tries it before Windows-1252, with the
+  same test: most byte pairs in A1-FE and the whole file valid GB18030.
+- **Edit Externally in a `.txt` file.** WinMR opens the editor at the line
+  of the shown text, whose heading lines have `#` added. MacMR notes the
+  lines `AddChapterHeadings` rewrote (`LineEdit`) and `FilePlace` gives the
+  line, column and offset in the file itself, so TextEdit's caret lands
+  right too; on a heading line it goes to the line start.
 - **Slug lower-casing.** WinMDV uses `CharLowerBuffW`. MacMR lower-cases
   ASCII, Latin-1, Latin Extended-A, Greek and Cyrillic itself; other scripts
   have no case. Headings in those scripts get the same slugs as before.
@@ -121,6 +145,12 @@ underline, pointing hand).
   WinMDV's pixel numbers as points; ⌘ replaces Ctrl for the keys and the
   wheel. Other tabs' saved scroll offsets are scaled, as in WinMDV.
 - **Edit Externally.** macOS has no "edit" verb; see the table above.
+- **Reader context menu.** The reader's right-click menu is WinMR's
+  (Translate, Copy, Select All, Translate on Hover), so NSTextView's own
+  items (Look Up, Services, Speech, ...) are no longer offered there. The
+  rest time is fixed at 0.5 s (WinMR uses the larger of Windows' hover
+  time and 0.5 s; macOS has no such setting). EPUB is not ported, so only
+  Markdown and text tabs translate.
 
 ## Window geometry
 

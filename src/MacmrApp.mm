@@ -33,6 +33,7 @@
 
 #include "MacmrApp.h"
 #include "HelpWindow.h"
+#include "Translator.h"
 
 #include "core/MdDocument.h"
 #include "core/Settings.h"
@@ -298,6 +299,7 @@
     outline_.allowsMultipleSelection = NO;
     outline_.dataSource = self;
     outline_.delegate = self;
+    outline_.menu = [self contentsMenu];
     outlineScroll_.documentView = outline_;
     [sidebar_ addSubview:outlineScroll_];
 
@@ -342,6 +344,7 @@
                                              selector:@selector(readerScrolled:)
                                                  name:NSViewBoundsDidChangeNotification
                                                object:readerScroll_.contentView];
+    translator_ = [[MmrTranslator alloc] initWithController:self reader:reader_];
 
     statusView_ = [[MmrStatusView alloc] initWithFrame:NSZeroRect];
     statusView_.state = state_;
@@ -661,7 +664,7 @@
     }
     [self setPdfShown:false];
     try {
-        core::Refresh(*tab, reload, [self renderOptions]);
+        core::Refresh(*tab, reload, [self renderOptions], BookFontCheck());
         [self showDocument:*tab];
         [self rebuildOutline];
         state_->status = core::DocumentStatus(*tab);
@@ -797,7 +800,7 @@
 }
 
 /*****************************************************************************
- * attachPictures:path:to:width:zoom:
+ * attachPictures:path:book:to:width:zoom:
  *
  * Gives each picture's U+FFFC an NSTextAttachment, sized as WinMDV sizes
  * it: its pixels times the zoom, shrunk (keeping its shape) to the text
@@ -807,6 +810,7 @@
  *****************************************************************************/
 - (BOOL)attachPictures:(const core::Document&)document
                   path:(const fs::path&)path
+                  book:(const core::epub::Book*)book
                     to:(NSTextStorage*)storage
                  width:(CGFloat)width
                   zoom:(CGFloat)zoom
@@ -823,8 +827,7 @@
         if ([text characterAtIndex:at] != 0xfffc) {
             continue;
         }
-        const auto file = core::PictureFile(picture.target, path);
-        NSImage* image = file ? [self pictureAt:*file] : nil;
+        NSImage* image = [self pictureFor:picture.target path:path book:book];
         if (image == nil) {
             continue;
         }
@@ -835,6 +838,14 @@
         const NSSize pixels = PixelSize(image);
         CGFloat w = pixels.width * zoom;
         CGFloat h = pixels.height * zoom;
+        if (picture.emWidth > 0 || picture.emHeight > 0) {
+            // A book's picture sized in ems: emPoints is the text size at
+            // the zoom; a side of 0 keeps the picture's shape.
+            const CGFloat ew = picture.emWidth * picture.emPoints;
+            const CGFloat eh = picture.emHeight * picture.emPoints;
+            w = ew > 0 ? ew : eh * pixels.width / std::max<CGFloat>(1, pixels.height);
+            h = eh > 0 ? eh : ew * pixels.height / std::max<CGFloat>(1, pixels.width);
+        }
         if (w > room) {
             h = h * room / w;
             w = room;
@@ -861,7 +872,7 @@
     if (tab.document.pictures.empty()) {
         return NO;
     }
-    return [self attachPictures:tab.document path:tab.path to:storage_ width:[self readerTextWidth]
+    return [self attachPictures:tab.document path:tab.path book:tab.book.get() to:storage_ width:[self readerTextWidth]
                            zoom:state_->zoom / 100.0];
 }
 
@@ -1274,6 +1285,9 @@
     const core::LinkAction action = core::ClassifyLink(target, tab->path);
     switch (action.kind) {
     case core::LinkKind::Anchor: {
+        if ([self jumpToBookLink:target]) {
+            break;
+        }
         const long heading = core::FindHeading(tab->document, action.anchor);
         if (heading >= 0) {
             [self jumpToHeading:static_cast<size_t>(heading)];
@@ -1423,7 +1437,7 @@
 {
     (void)sender;
     NSOpenPanel* panel = [NSOpenPanel openPanel];
-    panel.title = @"Open Markdown or PDF";
+    panel.title = @"Open Markdown, PDF or EPUB";
     panel.allowsMultipleSelection = YES;
     panel.canChooseDirectories = NO;
     panel.canChooseFiles = YES;
@@ -1842,7 +1856,10 @@
         ++at;
     }
     const long predicted = core::PredictedPosition(tab.document, static_cast<long>(at));
-    return core::LocateSource(tab.source, core::SourceOffset(tab.document, tab.source, predicted));
+    // A .txt file's source has chapter lines made headings; the place is
+    // given in the file as written.
+    return core::FilePlace(core::LocateSource(tab.source, core::SourceOffset(tab.document, tab.source, predicted)),
+                           tab.sourceEdits);
 }
 
 // A string as one query value, with the separators a query uses escaped.
@@ -2053,6 +2070,10 @@ static bool PlaceTextEditCaret(pid_t process, NSURL* file, long offset)
         [self openPdfElsewhere:*tab];
         return;
     }
+    if (tab->epub) {
+        // A book is read, not edited: its Markdown is made on opening.
+        return;
+    }
     NSWorkspace* workspace = [NSWorkspace sharedWorkspace];
     NSURL* file = [NSURL fileURLWithPath:NsUtf8(tab->path.string())];
     NSURL* bundle = [NSBundle mainBundle].bundleURL.URLByResolvingSymlinksInPath;
@@ -2145,8 +2166,13 @@ static bool PlaceTextEditCaret(pid_t process, NSURL* file, long offset)
     options.theme = core::Theme::AyuLight;
     options.zoomPercent = 100;
     options.widthTwips = static_cast<int>(width * 20);
+    options.plainText = core::IsPlainText(tab.path);
     const fs::path path = tab.path;
-    options.pictures = [path](const std::u16string& target) { return core::PictureFile(target, path).has_value(); };
+    if (tab.book) {
+        core::UseBook(tab.book, options);
+    } else {
+        options.pictures = [path](const std::u16string& target) { return core::PictureFile(target, path).has_value(); };
+    }
     core::Document document = core::RenderMarkdown(tab.source, options);
     NSData* data = [NSData dataWithBytes:document.rtf.data() length:document.rtf.size()];
     NSAttributedString* parsed = [[NSAttributedString alloc] initWithRTF:data documentAttributes:NULL];
@@ -2166,7 +2192,7 @@ static bool PlaceTextEditCaret(pid_t process, NSURL* file, long offset)
     view.textContainer.lineFragmentPadding = 0;
     [view.textStorage setAttributedString:parsed];
     core::LocatePositions(document, U16(view.textStorage.string));
-    [self attachPictures:document path:path to:view.textStorage width:width zoom:1.0];
+    [self attachPictures:document path:path book:tab.book.get() to:view.textStorage width:width zoom:1.0];
     if (document.hasTables) {
         FitTables(view.textStorage, width);
     }
@@ -2565,8 +2591,13 @@ static bool PlaceTextEditCaret(pid_t process, NSURL* file, long offset)
         action == @selector(copyPageImage:) || action == @selector(showDocumentInfo:)) {
         return pdf;
     }
-    if (action == @selector(closeTab:) || action == @selector(reload:) ||
-        action == @selector(editExternally:) || action == @selector(findAction:)) {
+    if (action == @selector(editExternally:)) {
+        return hasTab && !state_->model.Current()->epub;
+    }
+    if (action == @selector(expandAllContents:) || action == @selector(collapseAllContents:)) {
+        return [self contentsCanFold];
+    }
+    if (action == @selector(closeTab:) || action == @selector(reload:) || action == @selector(findAction:)) {
         return hasTab;
     }
     if (action == @selector(printDocument:)) {
@@ -2697,6 +2728,10 @@ static bool PlaceTextEditCaret(pid_t process, NSURL* file, long offset)
         }
         if (event.type == NSEventTypeScrollWheel) {
             return [strongSelf commandWheel:event] ? nil : event;
+        }
+        // Esc closes the translation popup before anything else.
+        if (event.keyCode == kEscapeKeyCode && [strongSelf->translator_ dismiss]) {
+            return nil;
         }
         const KeyAction action = [strongSelf keyActionFor:event];
         if (action.command == KeyCommand::None) {
@@ -2846,17 +2881,28 @@ static bool PlaceTextEditCaret(pid_t process, NSURL* file, long offset)
     std::ostringstream report;
     try {
         core::Tab* tab = state_->model.Current();
-        if (tab == nullptr || !tab->loaded) {
+        if (tab == nullptr) {
             throw std::runtime_error("No document loaded.");
+        }
+        if (!tab->loaded) {
+            // The reason, such as a damaged or protected book.
+            throw std::runtime_error(state_->status);
         }
         if (tab->pdf) {
             report << [self smokeTestPdf];
         } else {
             const std::u16string text = U16(storage_.string);
-            for (const auto& heading : tab->document.headings) {
+            // A book's contents entries need not repeat the text they lead
+            // to ("Part Two" over a "Chapter Two" heading); they are counted.
+            size_t matched = 0;
+            size_t first = 0;
+            for (size_t i = 0; i < tab->document.headings.size(); ++i) {
+                const auto& heading = tab->document.headings[i];
                 const auto at = static_cast<size_t>(heading.position);
                 const bool matches = at <= text.size() && text.compare(at, heading.title.size(), heading.title) == 0;
-                if (!matches) {
+                if (matches && matched++ == 0) {
+                    first = i;
+                } else if (!matches && !tab->book) {
                     throw std::runtime_error("Incorrect heading navigation position.");
                 }
             }
@@ -2880,9 +2926,12 @@ static bool PlaceTextEditCaret(pid_t process, NSURL* file, long offset)
                 if (static_cast<long>(reader_.selectedRange.location) != tab->document.headings.back().position) {
                     throw std::runtime_error("TOC jump failed.");
                 }
-                const bool found = [self findFromTop:NsUtf16(tab->document.headings.front().title)];
-                if (!found || static_cast<long>(reader_.selectedRange.location) !=
-                                  tab->document.headings.front().position) {
+                const auto& heading = tab->document.headings[first];
+                // A book's title may come earlier too, on its own contents
+                // page; the search from the top stops at the first.
+                const long expected = tab->book ? static_cast<long>(text.find(heading.title)) : heading.position;
+                const bool found = matched == 0 || [self findFromTop:NsUtf16(heading.title)];
+                if (!found || (matched != 0 && static_cast<long>(reader_.selectedRange.location) != expected)) {
                     throw std::runtime_error("Search failed.");
                 }
             }
@@ -2929,9 +2978,18 @@ static bool PlaceTextEditCaret(pid_t process, NSURL* file, long offset)
                 throw std::runtime_error("Print to PDF failed.");
             }
             fs::remove(pdf, ignored);
+            const std::string contents = [self smokeTestContents];
+            const std::string book = [self smokeTestBook:text matched:matched];
+            NSString* translation = [translator_ smokeTest];
+            if ([translation isEqualToString:@"fail"]) {
+                throw std::runtime_error("Translation failed.");
+            }
             report << "PASS\nheadings=" << tab->document.headings.size() << "\ncharacters=" << text.size()
+                   << "\nplain_text=" << (core::IsPlainText(tab->path) ? 1 : 0) << "\nfirst_heading="
+                   << (tab->document.headings.empty() ? std::string() : core::ToUtf8(tab->document.headings.front().title))
                    << "\nstartup_ms=" << state_->startupMs
-                   << "\nsidebar_resize=pass\ntoc_navigation=pass\nsearch=pass\nduplicate_tabs=pass\ntext_size=pass\ntab_menu=pass\nprint=pass\n";
+                   << "\nsidebar_resize=pass\ntoc_navigation=pass\nsearch=pass\nduplicate_tabs=pass\ntext_size=pass\ntab_menu=pass\nprint=pass\n"
+                   << "translation=" << translation.UTF8String << "\n" << contents << book;
             [self scrollReaderTo:0];
         }
     } catch (const std::exception& error) {
@@ -2982,7 +3040,7 @@ namespace {
 
 void PrintUsage()
 {
-    std::cout << "Usage: MacMR [--profile <folder>] [--smoke-test] [--report <file>] [file.md | file.pdf ...]\n";
+    std::cout << "Usage: MacMR [--profile <folder>] [--smoke-test] [--report <file>] [file.md | file.pdf | file.epub ...]\n";
 }
 
 // AppKit passes its own arguments: "-psn_..." from older Finders and

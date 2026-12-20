@@ -22,6 +22,8 @@
 
 #pragma once
 
+#include "core/TextFonts.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -37,8 +39,8 @@ enum class Theme { AyuDark, AyuLight };
 
 // How a file's bytes were decoded, remembered between reloads. Legacy is
 // WinMDV's Ansi: bytes that are neither UTF-8 nor UTF-16, read as
-// Windows-1252.
-enum class Encoding { Unknown, Utf8, Utf16, Legacy };
+// Windows-1252. Gb18030 is Chinese text in GB18030, GBK or GB2312.
+enum class Encoding { Unknown, Utf8, Utf16, Gb18030, Legacy };
 
 // Files above this are refused rather than rendered, as in WinMDV.
 constexpr std::uintmax_t kMaxFileBytes = 64u * 1024u * 1024u;
@@ -87,6 +89,12 @@ struct Picture {
   unsigned listDepth = 0;     // indent, so a picture can be fitted to the width left
   unsigned quoteDepth = 0;
   unsigned columns = 0;       // the table's column count when in a cell, else 0
+  // Set by an "em:WxH" title (see PictureEmTitle): the picture is sized to
+  // the text around it, one em being `emPoints` (zoom included). A side of
+  // 0 follows the picture's aspect ratio. Both 0 for an ordinary picture.
+  double emWidth = 0;
+  double emHeight = 0;
+  double emPoints = 12;
 };
 
 // A fenced or indented code block, or front matter: one paragraph in the
@@ -134,6 +142,13 @@ struct RenderOptions {
   std::string bodyFont = "HelveticaNeue";
   std::string codeFont = "Menlo-Regular";
   PictureCheck pictures;
+  // Text set in other fonts (an EPUB book's); must outlive the call. The
+  // faces follow the two reader fonts in the RTF font table, \f2 on.
+  const TextFonts* fonts = nullptr;
+  // A .txt file (see PlainText.h): each line is a paragraph of its own
+  // unless the text is hard wrapped, when only indented lines start one.
+  // Either way no line is added or removed.
+  bool plainText = false;
 };
 
 // Both conversions throw on invalid input rather than substituting U+FFFD,
@@ -148,8 +163,15 @@ bool IsValidUtf8(std::string_view bytes);
 // controls of the same value, as MultiByteToWideChar does.
 std::u16string DecodeWindows1252(std::string_view bytes);
 
+// Chinese text in GB18030 (which includes GBK and GB2312) to UTF-8, with
+// iconv. Throws on bytes that are not GB18030. The pair A3 A0, undefined in
+// GBK, which old Chinese text tools wrote to indent paragraphs, becomes a
+// full-width space rather than a private-use character drawn as a box.
+std::string DecodeGb18030(std::string_view bytes);
+
 // Returns UTF-8. Accepts UTF-8 with or without a BOM and UTF-16 with a BOM;
-// anything else is decoded as Windows-1252.
+// anything else is decoded as GB18030 when it is mostly common Chinese
+// characters (both bytes A1-FE) and valid GB18030, else as Windows-1252.
 // `encoding` is in and out: pass what the last good read found (Unknown on
 // first load), and it is updated to what this read found. A file known to
 // be UTF-8 that now ends mid-character is a write still in progress and
@@ -163,6 +185,10 @@ std::u16string Slug(std::u16string_view text);
 // Decodes %XX escapes in a link target. Returns the text unchanged when the
 // decoded bytes are not valid UTF-8, so a stray '%' still finds its file.
 std::u16string DecodeUrl(std::u16string_view text);
+
+// One HTML character reference, "&amp;" or "&#160;" with the & and ;. Unknown
+// names are returned as written.
+std::u16string DecodeHtmlEntity(std::string_view entity);
 
 // YAML front matter: a "---" first line up to the next "---" or "..." line.
 // Returns the bytes to skip (0 when there is none) and sets `yaml` to the

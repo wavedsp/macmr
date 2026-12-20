@@ -83,18 +83,20 @@ Settings Settings::Parse(const std::string& text) {
   Settings settings;
   std::istringstream input(text.compare(0, 3, "\xef\xbb\xbf") == 0 ? text.substr(3) : text);
   std::string line;
-  bool inSection = true;
+  // Keys before any section header belong to [MacMR], as they always have.
+  Section* section = &settings.values_;
   while (std::getline(input, line)) {
     const auto trimmed = Trim(line);
     if (trimmed.empty() || trimmed[0] == ';' || trimmed[0] == '#') continue;
     if (trimmed[0] == '[') {
-      inSection = trimmed == std::string("[") + kSection + "]";
+      const auto name = trimmed.size() > 2 && trimmed.back() == ']' ? trimmed.substr(1, trimmed.size() - 2) : std::string();
+      section = name == kSection ? &settings.values_ : name.empty() ? nullptr : &settings.sections_[name];
       continue;
     }
     const auto equals = trimmed.find('=');
-    if (!inSection || equals == std::string::npos) continue;
+    if (section == nullptr || equals == std::string::npos) continue;
     const auto key = Trim(trimmed.substr(0, equals));
-    if (!key.empty()) settings.values_[key] = Unescape(Trim(trimmed.substr(equals + 1)));
+    if (!key.empty()) (*section)[key] = Unescape(Trim(trimmed.substr(equals + 1)));
   }
   return settings;
 }
@@ -102,6 +104,11 @@ Settings Settings::Parse(const std::string& text) {
 std::string Settings::Format() const {
   std::string text = std::string("[") + kSection + "]\n";
   for (const auto& [key, value] : values_) text += key + "=" + Escape(value) + "\n";
+  for (const auto& [name, keys] : sections_) {
+    if (keys.empty()) continue;
+    text += "\n[" + name + "]\n";
+    for (const auto& [key, value] : keys) text += key + "=" + Escape(value) + "\n";
+  }
   return text;
 }
 
@@ -154,6 +161,14 @@ long Settings::GetInt(const std::string& key, long fallback) const {
   const bool whole = end != begin && *end == '\0' && errno == 0;
   return whole ? value : fallback;
 }
+
+const Settings::Section& Settings::GetSection(const std::string& name) const {
+  static const Section empty;
+  const auto found = sections_.find(name);
+  return found == sections_.end() ? empty : found->second;
+}
+
+void Settings::SetSection(const std::string& name, Section keys) { sections_[name] = std::move(keys); }
 
 void Settings::Set(const std::string& key, const std::string& value) { values_[key] = value; }
 void Settings::SetInt(const std::string& key, long value) { values_[key] = std::to_string(value); }

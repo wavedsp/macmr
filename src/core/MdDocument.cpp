@@ -31,11 +31,14 @@
 
 #include "core/Emoji.h"
 #include "core/Highlight.h"
+#include "core/PlainText.h"
+#include <iconv.h>
 #include <md4c.h>
 extern "C" {
 #include <entity.h>
 }
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <fstream>
 #include <iterator>
@@ -245,13 +248,68 @@ size_t IncompleteTail(std::string_view bytes) {
   return 0;
 }
 
+// Chinese text in GB18030 rather than Windows-1252. Almost any byte pair is
+// valid GBK, so Western text with accents (0xE9 0x73 in "cafés") would
+// decode as well; real Chinese mostly uses GB2312's common characters, whose
+// two bytes are both A1-FE, while an accent is followed by an ASCII byte.
+// WinMR asks this only on a Windows whose code page is not East Asian; the
+// Mac's legacy fallback is always Windows-1252, so it is always asked.
+bool LooksLikeGb18030(std::string_view bytes) {
+  size_t pairs = 0, common = 0;
+  for (size_t i = 0; i < bytes.size();) {
+    const auto lead = static_cast<unsigned char>(bytes[i]);
+    if (lead < 0x80) { ++i; continue; }
+    if (i + 1 >= bytes.size()) return false;
+    const auto trail = static_cast<unsigned char>(bytes[i + 1]);
+    if (trail >= '0' && trail <= '9') { i += 4; continue; }   // four-byte sequence
+    ++pairs;
+    // A3 A0 is the full-width space old Chinese text tools wrote to indent.
+    if (lead >= 0xa1 && lead <= 0xfe && (trail >= 0xa1 || (lead == 0xa3 && trail == 0xa0)) && trail <= 0xfe) ++common;
+    i += 2;
+  }
+  return pairs && common * 10 >= pairs * 8;
+}
+
 } // namespace
+
+/*****************************************************************************
+ * DecodeGb18030
+ *
+ * iconv, which macOS and glibc both have, in one pass with no substitution,
+ * so a byte that is not GB18030 fails the whole decode as
+ * MB_ERR_INVALID_CHARS does on Windows.
+ *
+ *****************************************************************************/
+std::string DecodeGb18030(std::string_view bytes) {
+  const iconv_t converter = iconv_open("UTF-8", "GB18030");
+  if (converter == reinterpret_cast<iconv_t>(-1)) throw std::runtime_error("GB18030 is not available.");
+  // Each GB18030 character of 1, 2 or 4 bytes is at most 4 UTF-8 bytes.
+  std::string result(bytes.size() * 2 + 4, '\0');
+  char* in = const_cast<char*>(bytes.data());
+  size_t inLeft = bytes.size();
+  char* out = result.data();
+  size_t outLeft = result.size();
+  const size_t converted = iconv(converter, &in, &inLeft, &out, &outLeft);
+  const int error = errno;
+  iconv_close(converter);
+  if (converted == static_cast<size_t>(-1) || inLeft) {
+    throw std::runtime_error(error == E2BIG ? "Cannot decode this file." : "This file is not valid GB18030.");
+  }
+  result.resize(result.size() - outLeft);
+  // GBK leaves A3 A0 undefined and iconv gives the private-use U+E5E5, which
+  // fonts draw as a box; it is the full-width space of that row. Both are
+  // three bytes in UTF-8.
+  for (size_t at = result.find("\xee\x97\xa5"); at != std::string::npos; at = result.find("\xee\x97\xa5", at + 3))
+    result.replace(at, 3, "\xe3\x80\x80");
+  return result;
+}
 
 /*****************************************************************************
  * ReadMarkdown
  *
- * The encoding rules of WinMDV, byte for byte; only the legacy fallback is
- * fixed to Windows-1252 instead of the system ANSI code page.
+ * The encoding rules of WinMR, byte for byte; only the legacy fallback is
+ * fixed to Windows-1252 instead of the system ANSI code page, after
+ * GB18030 for text that looks Chinese.
  *
  *****************************************************************************/
 std::string ReadMarkdown(const std::filesystem::path& path, Encoding& encoding) {
@@ -295,6 +353,15 @@ std::string ReadMarkdown(const std::filesystem::path& path, Encoding& encoding) 
   const auto tail = IncompleteTail(bytes);
   const bool partial = tail && IsValidUtf8(std::string_view(bytes).substr(0, bytes.size() - tail));
   if (partial && encoding == Encoding::Utf8) throw std::runtime_error("This file ends inside a UTF-8 character.");
+  if (LooksLikeGb18030(bytes)) {
+    try {
+      auto result = DecodeGb18030(bytes);
+      encoding = Encoding::Gb18030;
+      return result;
+    } catch (const std::exception&) {
+      // Not valid GB18030 after all: Windows-1252 below.
+    }
+  }
   auto result = ToUtf8(DecodeWindows1252(bytes));
   encoding = Encoding::Legacy;
   return result;
@@ -498,6 +565,13 @@ public:
   // open, so the index stays valid until LeaveBlock clears it.
   long heading = -1;
   std::string_view source;      // the whole Markdown, for SourceMark offsets
+  unsigned spanDepth = 0;       // open spans of any kind, each an RTF group
+  bool plainText = false;       // a .txt file: lines are paragraphs, see SoftBreak
+  bool wrapped = false;         // the plain text is hard wrapped
+  size_t textEnd = 0;           // the source offset just past the last text
+  FaceCursor faces;             // book fonts, see TextFonts.h
+  unsigned pendingFace = 0;     // the face of `pending`, 0 for the reader's
+  unsigned codeSpans = 0;       // open code spans, which keep the code font
 
   // Notes that reader text from `position` on comes from `text` in the
   // source. Pointers MD4C makes up itself (line breaks, entities it
@@ -538,7 +612,8 @@ public:
   explicit Renderer(const RenderOptions& options)
     : width(std::clamp(options.widthTwips, 2400, 30000)),
       zoom(std::clamp(options.zoomPercent, 50, 250)),
-      pictures(options.pictures) {
+      pictures(options.pictures),
+      faces(options.fonts) {
     const char* colors = options.theme == Theme::AyuLight
       ? "{\\colortbl;\\red87\\green95\\blue102;\\red250\\green250\\blue250;"
         "\\red87\\green95\\blue102;\\red57\\green158\\blue230;"
@@ -562,7 +637,8 @@ public:
         "\\red255\\green180\\blue84;\\red89\\green194\\blue255;}";
     document.rtf = "{\\rtf1\\ansi\\ansicpg1252\\deff0\\uc1"
       "{\\fonttbl{\\f0\\fswiss\\fcharset0 " + FontName(options.bodyFont) +
-      ";}{\\f1\\fmodern\\fcharset0 " + FontName(options.codeFont) + ";}}" + colors +
+      ";}{\\f1\\fmodern\\fcharset0 " + FontName(options.codeFont) + ";}" +
+      (options.fonts ? RtfFontTable(*options.fonts, 2) : std::string()) + "}" + colors +
       "\\viewkind4\\deftab" + Z(400) + "\\paperw" + std::to_string(width) +
       "\\margl0\\margr0\\f0\\fs" + Z(24) + "\\cf1 ";
   }
@@ -635,7 +711,53 @@ public:
     if (pending.empty()) return;
     const auto text = ReplaceEmoji(pending);
     pending.clear();
-    Write(FromUtf8(text));
+    WriteFaced(FromUtf8(text));
+  }
+
+  // Adds ordinary source text to `pending`, flushing wherever its book
+  // font changes.
+  void AddText(const char* text, size_t size) {
+    if (!faces.Active() || text < source.data() || text + size > source.data() + source.size()) {
+      pending.append(text, size);
+      return;
+    }
+    size_t offset = static_cast<size_t>(text - source.data());
+    const size_t end = offset + size;
+    while (offset < end) {
+      size_t until = 0;
+      const auto face = faces.At(offset, until);
+      const auto stop = std::min(end, std::max(until, offset + 1));
+      if (face != pendingFace) {
+        Flush();
+        pendingFace = face;
+      }
+      pending.append(source.substr(offset, stop - offset));
+      offset = stop;
+    }
+  }
+
+  // Text MD4C made itself (an entity, a break) takes the font of where it is.
+  void FaceFor(const char* text) {
+    if (!faces.Active() || text < source.data() || text >= source.data() + source.size()) return;
+    size_t until = 0;
+    const auto face = faces.At(static_cast<size_t>(text - source.data()), until);
+    if (face != pendingFace) {
+      Flush();
+      pendingFace = face;
+    }
+  }
+
+  // Writes `text` in the current book font; headings and code keep the
+  // reader's. The group inherits bold and italic from the spans around it.
+  void WriteFaced(std::u16string_view text) {
+    if (!pendingFace || heading >= 0 || code || codeSpans) {
+      Write(text);
+      return;
+    }
+    if (!paragraph && !cell) StartParagraph();
+    document.rtf += "{\\f" + std::to_string(1 + pendingFace) + " ";
+    Write(text);
+    document.rtf += "}";
   }
 
   // The code block paragraph; the fill is \cb because Cocoa has no
@@ -702,8 +824,14 @@ public:
   // Puts the U+FFFC that stands for a picture where its alt text would be.
   // Written directly rather than through Write, so a picture in a heading
   // does not end up in the contents title.
-  void AddPicture(const std::u16string& target) {
+  void AddPicture(const std::u16string& target, std::string_view title) {
     Picture picture;
+    double emWidth = 0, emHeight = 0;
+    if (ParseEmTitle(title, emWidth, emHeight)) {
+      picture.emWidth = emWidth;
+      picture.emHeight = emHeight;
+    }
+    picture.emPoints = fontSize * zoom / 200.0;
     picture.target = target;
     picture.position = picture.sourcePosition = Position();
     picture.listDepth = static_cast<unsigned>(lists.size());
@@ -846,6 +974,7 @@ public:
     Flush();
     if (!paragraph && !cell) StartParagraph();
     document.rtf += "{";
+    ++spanDepth;
     switch (type) {
       case MD_SPAN_EM: document.rtf += "\\i\\cf14 "; break;
       case MD_SPAN_STRONG: document.rtf += cell ? "\\cf3 " : "\\b\\cf3 "; break;
@@ -853,6 +982,7 @@ public:
       // A little smaller than the text around it, as a code block is
       // smaller than body text, so code in a heading or a cell keeps scale.
       case MD_SPAN_CODE:
+        ++codeSpans;
         document.rtf += "\\f1\\fs" + Z((fontSize * 9 + 5) / 10) + "\\cf6\\highlight5\\cb5 ";
         break;
       case MD_SPAN_A: {
@@ -872,12 +1002,13 @@ public:
         // remote URL, a missing file) becomes a link labelled with the alt
         // text that opens the picture in the default viewer. Either way the
         // image is a link, so clicking a picture opens it too.
-        const auto target = Attribute(static_cast<MD_SPAN_IMG_DETAIL*>(detail)->src);
+        const auto* image = static_cast<MD_SPAN_IMG_DETAIL*>(detail);
+        const auto target = Attribute(image->src);
         openLinks.push_back(document.links.size());
         document.links.push_back({target, Position(), 0, {}, 0});
         if (pictures && pictures(target)) {
           images.push_back(Image::Picture);
-          AddPicture(target);
+          AddPicture(target, ToUtf8(Attribute(image->title)));
           hideText = true;
           break;
         }
@@ -892,6 +1023,7 @@ public:
 
   void LeaveSpan(MD_SPANTYPE type) {
     Flush();
+    if (type == MD_SPAN_CODE && codeSpans) --codeSpans;
     bool linked = type == MD_SPAN_A;
     if (type == MD_SPAN_IMG) {
       const auto image = images.back();
@@ -908,6 +1040,28 @@ public:
       openLinks.pop_back();
     }
     document.rtf += "}";
+    if (spanDepth) --spanDepth;
+  }
+
+  // A line break inside a paragraph. In Markdown it is a space, as is a line
+  // of hard-wrapped plain text; other plain text keeps each line a paragraph,
+  // as do indented lines. Lines joined from Chinese text get no space.
+  void SoftBreak() {
+    if (!plainText) {
+      Write(u" ");
+      return;
+    }
+    const auto end = source.find('\n', std::min(textEnd, source.size()));
+    const auto line = end == std::string_view::npos ? std::string_view{} : source.substr(end + 1);
+    // A span is an RTF group, so a paragraph cannot end inside one.
+    if ((!wrapped || IndentedLine(line)) && paragraph && heading < 0 && !cell && !spanDepth) {
+      StartParagraph();
+      return;
+    }
+    const auto first = line.find_first_not_of(" \t");
+    if (first != std::string_view::npos && !document.text.empty() && WideCharacter(document.text.back()) &&
+      WideCharacter(FirstCharacter(line.substr(first)))) return;
+    Write(u" ");
   }
 };
 
@@ -957,6 +1111,8 @@ Document RenderMarkdown(std::string_view markdown, const RenderOptions& options)
   if (markdown.size() > std::numeric_limits<MD_SIZE>::max()) throw std::runtime_error("Markdown is too large.");
   Renderer renderer(options);
   renderer.source = markdown;
+  renderer.plainText = options.plainText;
+  renderer.wrapped = options.plainText && HardWrapped(markdown);
   // Front matter is metadata, not part of the text; it is shown as a YAML
   // block, as MarkText does, rather than read as a rule and a heading.
   std::string_view yaml;
@@ -970,6 +1126,9 @@ Document RenderMarkdown(std::string_view markdown, const RenderOptions& options)
   MD_PARSER parser{};
   parser.flags = MD_FLAG_TABLES | MD_FLAG_STRIKETHROUGH | MD_FLAG_TASKLISTS |
     MD_FLAG_PERMISSIVEAUTOLINKS | MD_FLAG_NOHTML;
+  // Books indent their paragraphs with spaces or a tab; in a .txt file that
+  // is never code. Fenced code still is.
+  if (options.plainText) parser.flags |= MD_FLAG_NOINDENTEDCODEBLOCKS;
   parser.enter_block = [](MD_BLOCKTYPE type, void* detail, void* context) {
     static_cast<Renderer*>(context)->EnterBlock(type, detail); return 0;
   };
@@ -984,6 +1143,8 @@ Document RenderMarkdown(std::string_view markdown, const RenderOptions& options)
   };
   parser.text = [](MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* context) {
     auto& output = *static_cast<Renderer*>(context);
+    if (text >= output.source.data() && text < output.source.data() + output.source.size())
+      output.textEnd = static_cast<size_t>(text - output.source.data()) + size;
     if (output.hideText) return 0;
     if (output.code) {
       output.Mark(output.Position() + static_cast<long>(output.codeText.size()), text);
@@ -994,16 +1155,17 @@ Document RenderMarkdown(std::string_view markdown, const RenderOptions& options)
     // splits; code spans, entities and breaks are taken as they are.
     if (type == MD_TEXT_NORMAL) {
       output.Mark(output.Position() + Renderer::Utf16Length(output.pending), text);
-      output.pending.append(text, size);
+      output.AddText(text, size);
       return 0;
     }
+    output.FaceFor(text);
     output.Flush();
     output.Mark(output.Position(), text);
-    if (type == MD_TEXT_SOFTBR) output.Write(u" ");
+    if (type == MD_TEXT_SOFTBR) output.SoftBreak();
     else if (type == MD_TEXT_BR) output.Write(u"\v");
     else if (type == MD_TEXT_NULLCHAR) output.Write(u"\ufffd");
-    else if (type == MD_TEXT_ENTITY) output.Write(DecodeEntity({text, size}));
-    else output.Write(FromUtf8({text, size}));
+    else if (type == MD_TEXT_ENTITY) output.WriteFaced(DecodeEntity({text, size}));
+    else output.WriteFaced(FromUtf8({text, size}));
     return 0;
   };
   const int result = md_parse(markdown.data(), static_cast<MD_SIZE>(markdown.size()), &parser, &renderer);
@@ -1013,6 +1175,8 @@ Document RenderMarkdown(std::string_view markdown, const RenderOptions& options)
   renderer.document.rtf += "}";
   return std::move(renderer.document);
 }
+
+std::u16string DecodeHtmlEntity(std::string_view entity) { return DecodeEntity(entity); }
 
 Document RenderMarkdown(std::string_view markdown, int widthTwips, Theme theme) {
   RenderOptions options;

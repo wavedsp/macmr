@@ -115,12 +115,15 @@ void FitTables(NSTextStorage* storage, CGFloat width);
 void BoxCodeBlocks(NSTextStorage* storage, const core::Document& document, CGFloat zoom);
 // The key a PDF contents entry's fold is kept under in Tab::collapsed.
 std::u16string PdfFoldKey(NSInteger index, bool unfolded);
+// AppEpub.mm: the installed-font check books are read with.
+core::epub::FontCheck BookFontCheck();
 
 } // namespace macmr::app
 
 using namespace macmr::app;
 
 @class MmrRootView, MmrChromeView, MmrSidebarView, MmrDividerView, MmrReaderView, MmrStatusView, MmrPdfFindBar;
+@class MmrTranslator;
 
 // One contents entry. `index` is the heading's place in the document, so a
 // node maps straight back to Document::headings.
@@ -161,6 +164,8 @@ using namespace macmr::app;
     // A text view built by hand does not own its storage; this reference
     // keeps the TextKit chain alive.
     NSTextStorage* storage_;
+    // Chinese ⇄ English lookups over the reader (Translator.mm).
+    MmrTranslator* translator_;
     MmrStatusView* statusView_;
     NSPanel* aboutPanel_;
     NSMutableArray<MmrHeadingNode*>* nodes_;   // every listed heading, in order
@@ -210,6 +215,15 @@ using namespace macmr::app;
 - (void)loadCurrent:(BOOL)reload;
 - (void)showDocument:(core::Tab&)tab;
 - (BOOL)placePictures:(core::Tab&)tab;
+- (NSImage*)pictureAt:(const fs::path&)path;
+- (BOOL)attachPictures:(const core::Document&)document
+                  path:(const fs::path&)path
+                  book:(const core::epub::Book*)book
+                    to:(NSTextStorage*)storage
+                 width:(CGFloat)width
+                  zoom:(CGFloat)zoom;
+- (void)revealPosition:(long)position;
+- (void)jumpToHeading:(size_t)index;
 - (CGFloat)readerTextWidth;
 - (void)showStale:(core::Tab&)tab;
 - (CGFloat)scrollReaderTo:(CGFloat)y;
@@ -294,6 +308,18 @@ using namespace macmr::app;
 - (void)openPdfElsewhere:(const core::Tab&)tab;
 - (bool)pdfShowsPages;
 - (std::string)smokeTestPdf;
+@end
+
+// Books and the contents menu, in AppEpub.mm.
+@interface MmrController (Epub)
+- (NSImage*)pictureFor:(const std::u16string&)target path:(const fs::path&)path book:(const core::epub::Book*)book;
+- (bool)jumpToBookLink:(const std::u16string&)target;
+- (std::string)smokeTestBook:(const std::u16string&)text matched:(size_t)matched;
+- (NSMenu*)contentsMenu;
+- (bool)contentsCanFold;
+- (IBAction)expandAllContents:(id)sender;
+- (IBAction)collapseAllContents:(id)sender;
+- (std::string)smokeTestContents;
 @end
 
 // ===== Views (AppViews.mm) =====

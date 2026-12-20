@@ -27,10 +27,10 @@
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.productivity</string>
 
-	<!-- Markdown and PDF files can be opened with MacMR from the Finder's
-	     Open With menu and by dropping them on the Dock icon. The rank is
-	     Alternate so installing a viewer never takes .md away from the user's
-	     editor, nor .pdf from Preview. -->
+	<!-- Markdown, PDF and EPUB files can be opened with MacMR from the
+	     Finder's Open With menu and by dropping them on the Dock icon. The
+	     rank is Alternate so installing a viewer never takes .md away from
+	     the user's editor, nor .pdf from Preview, nor .epub from Books. -->
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
@@ -60,6 +60,22 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>com.adobe.pdf</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>EPUB Book</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>org.idpf.epub-container</string>
+			</array>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>epub</string>
 			</array>
 		</dict>
 	</array>

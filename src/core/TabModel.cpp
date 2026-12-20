@@ -103,6 +103,7 @@ AddOutcome TabModel::Add(const fs::path& input) {
   const auto found = std::find_if(tabs.begin(), tabs.end(), [&](const Tab& tab) { return SameFile(tab.path, path); });
   if (found != tabs.end()) {
     active = static_cast<int>(found - tabs.begin());
+    Remember(*found);
     return AddOutcome::Selected;
   }
   if (tabs.size() >= kMaxTabs) {
@@ -112,10 +113,58 @@ AddOutcome TabModel::Add(const fs::path& input) {
   }
   Tab tab;
   tab.path = path;
-  tab.pdf = IsPdfFile(path);
+  tab.epub = epub::IsEpubFile(path);
+  tab.pdf = !tab.epub && IsPdfFile(path);
+  ApplyRecord(tab);
+  Remember(tab);
   tabs.push_back(std::move(tab));
   active = static_cast<int>(tabs.size()) - 1;
   return AddOutcome::Added;
+}
+
+void TabModel::ApplyRecord(Tab& tab) const {
+  const auto found = std::find_if(history.begin(), history.end(),
+    [&](const DocumentRecord& record) { return SameFile(record.path, tab.path); });
+  if (found == history.end()) return;
+  tab.scroll = std::max(0.0, found->scroll);
+  tab.collapsed = found->collapsed;
+  tab.folded = tab.epub && found->folded;
+  if (tab.pdf) {
+    tab.pdfZoom = found->pdfZoom;
+    tab.pdfRotation = found->pdfRotation;
+  }
+  tab.hoverTranslate = found->hoverTranslate;
+}
+
+/*****************************************************************************
+ * TabModel::Remember
+ *
+ * WinMR's Remember. The scroll is the wanted place, so a reload that was
+ * clamped short does not lose it.
+ *
+ *****************************************************************************/
+void TabModel::Remember(const Tab& tab, bool used) {
+  auto found = std::find_if(history.begin(), history.end(),
+    [&](const DocumentRecord& record) { return SameFile(record.path, tab.path); });
+  if (found == history.end() || used) {
+    if (found != history.end()) history.erase(found);
+    DocumentRecord record;
+    record.path = tab.path;
+    history.insert(history.begin(), std::move(record));
+    found = history.begin();
+  }
+  found->scroll = std::max(0.0, tab.scroll);
+  found->collapsed = tab.collapsed;
+  found->folded = tab.epub && tab.folded;
+  found->pdfZoom = tab.pdf ? tab.pdfZoom : 0;
+  found->pdfRotation = tab.pdf ? tab.pdfRotation : 0;
+  found->hoverTranslate = tab.hoverTranslate;
+  const auto open = [&](const fs::path& path) {
+    return std::any_of(tabs.begin(), tabs.end(), [&](const Tab& other) { return SameFile(other.path, path); });
+  };
+  for (size_t i = history.size(); i-- > 0 && history.size() > kMaxHistory;) {
+    if (!open(history[i].path)) history.erase(history.begin() + static_cast<std::ptrdiff_t>(i));
+  }
 }
 
 /*****************************************************************************
@@ -126,6 +175,7 @@ AddOutcome TabModel::Add(const fs::path& input) {
  *****************************************************************************/
 void TabModel::Close(int index) {
   if (index < 0 || index >= static_cast<int>(tabs.size())) return;
+  Remember(tabs[static_cast<size_t>(index)]);
   tabs.erase(tabs.begin() + index);
   if (index < active) --active;
   active = tabs.empty() ? -1 : std::clamp(active, 0, static_cast<int>(tabs.size()) - 1);
@@ -134,6 +184,7 @@ void TabModel::Close(int index) {
 void TabModel::Select(int index) {
   if (tabs.empty()) return;
   active = std::clamp(index, 0, static_cast<int>(tabs.size()) - 1);
+  Remember(tabs[static_cast<size_t>(active)]);
 }
 
 int TabModel::Neighbour(int step) const {
@@ -167,16 +218,24 @@ bool HasChanged(const Tab& tab) {
  *
  * The file's stamp is checked again after reading: a change during the read
  * means a mix of old and new bytes, so the read is thrown away and the next
- * poll, seeing the new stamp, reads it again.
+ * poll, seeing the new stamp, reads it again. A .txt file's source is the
+ * text with chapter headings added (see PlainText.h).
  *
  *****************************************************************************/
-void Refresh(Tab& tab, bool reload, const RenderOptions& requested) {
+void Refresh(Tab& tab, bool reload, const RenderOptions& requested, const epub::FontCheck& fonts) {
   // Images that name a local picture are drawn inline; the check needs the
   // document's own folder, which only the tab knows.
   auto options = requested;
   if (!options.pictures) {
     options.pictures = [&tab](const std::u16string& target) { return PictureFile(target, tab.path).has_value(); };
   }
+  // A .txt file keeps a paragraph per line and, as WinMR, gets headings
+  // from its chapter lines. Lines are only prefixed, so a line of the
+  // source is still the line of the file.
+  options.plainText = IsPlainText(tab.path);
+  // A book's pictures and fonts come from inside it.
+  std::shared_ptr<const epub::Book> book = tab.book;
+  const auto useBook = [&options, &book] { UseBook(book, options); };
   const bool changed = tab.loaded && !reload && HasChanged(tab);
   if (changed) reload = true;
   if (reload || !tab.loaded) {
@@ -184,11 +243,28 @@ void Refresh(Tab& tab, bool reload, const RenderOptions& requested) {
     if (!before) throw std::runtime_error("Cannot open this file.");
     if (!tab.loaded) tab.stamp = *before;
     auto encoding = tab.encoding;
-    auto source = ReadMarkdown(tab.path, encoding);
+    std::string source;
+    std::vector<LineEdit> edits;
+    if (tab.epub) {
+      book = std::make_shared<const epub::Book>(epub::Read(tab.path, fonts));
+      source = book->markdown;
+      useBook();
+    } else {
+      source = ReadMarkdown(tab.path, encoding);
+      if (options.plainText) source = AddChapterHeadings(std::move(source), edits);
+    }
     const auto after = StampOf(tab.path);
     if (!after || *after != *before) throw std::runtime_error("The file changed while it was being read.");
     auto document = RenderMarkdown(source, options);
+    if (book) ApplyContents(document, *book);
+    // A book opens with its contents folded to the top level, once.
+    if (tab.epub && !tab.folded) {
+      tab.collapsed = ParentSlugs(document);
+      tab.folded = true;
+    }
+    tab.book = std::move(book);
     tab.source = std::move(source);
+    tab.sourceEdits = std::move(edits);
     tab.document = std::move(document);
     tab.encoding = encoding;
     tab.stamp = *before;
@@ -197,7 +273,10 @@ void Refresh(Tab& tab, bool reload, const RenderOptions& requested) {
     const bool restyled = tab.renderTheme != options.theme || tab.renderZoom != options.zoomPercent;
     const bool resized = tab.document.hasTables && tab.renderWidth != options.widthTwips;
     if (!restyled && !resized) return;
-    tab.document = RenderMarkdown(tab.source, options);
+    if (book) useBook();
+    auto document = RenderMarkdown(tab.source, options);
+    if (book) ApplyContents(document, *book);
+    tab.document = std::move(document);
   }
   tab.renderWidth = options.widthTwips;
   tab.renderZoom = options.zoomPercent;
@@ -226,7 +305,9 @@ std::string RefusedStatus(size_t count) {
 
 std::string DocumentStatus(const Tab& tab) {
   const auto count = tab.document.headings.size();
-  auto status = tab.path.string() + "  |  " + std::to_string(count) + " headings";
+  auto status = tab.path.string() + "  |  ";
+  if (tab.book && !tab.book->title.empty()) status += ToUtf8(tab.book->title) + "  |  ";
+  status += std::to_string(count) + (tab.book && !tab.book->contents.empty() ? " contents entries" : " headings");
   if (count > kMaxContents) status += " (contents lists the first " + std::to_string(kMaxContents) + ")";
   return status;
 }
@@ -237,6 +318,14 @@ std::string PdfStatus(const Tab& tab, long page, long pages, int zoomPercent) {
 }
 
 // ===================== PDF =======================
+
+namespace {
+
+int ReadPdfZoom(long zoom) {
+  return zoom == kPdfFitWidth || zoom == kPdfFitPage ? static_cast<int>(zoom) : ClampPdfZoom(zoom);
+}
+
+} // namespace
 
 int ClampPdfZoom(long percent) {
   return static_cast<int>(std::clamp(percent, static_cast<long>(kMinPdfZoom), static_cast<long>(kMaxPdfZoom)));
@@ -319,7 +408,43 @@ ViewState ReadViewState(const Settings& settings) {
  * gone, the next surviving tab takes its place.
  *
  *****************************************************************************/
+namespace {
+
+void ReadHistory(const Settings& settings, TabModel& model) {
+  model.history.clear();
+  const auto& keys = settings.GetSection("History");
+  const auto get = [&](const std::string& key) {
+    const auto found = keys.find(key);
+    return found == keys.end() ? std::string() : found->second;
+  };
+  const auto number = [&](const std::string& key, long fallback) {
+    Settings one;
+    one.Set("v", get(key));
+    return one.GetInt("v", fallback);
+  };
+  const long count = std::clamp(number("Count", 0), 0L, static_cast<long>(kMaxHistory));
+  for (long i = 0; i < count; ++i) {
+    const auto suffix = std::to_string(i);
+    const fs::path path = get("File" + suffix);
+    const bool listed = std::any_of(model.history.begin(), model.history.end(),
+      [&](const DocumentRecord& record) { return record.path == path; });
+    if (path.empty() || listed) continue;
+    DocumentRecord record;
+    record.path = path;
+    record.scroll = static_cast<double>(std::max(0L, number("Scroll" + suffix, 0)));
+    record.pdfZoom = ReadPdfZoom(number("Zoom" + suffix, kPdfFitWidth));
+    record.pdfRotation = NormalRotation(number("Rotation" + suffix, 0));
+    record.folded = number("Folded" + suffix, 0) != 0;
+    record.collapsed = ParseSlugs(get("Collapsed" + suffix));
+    record.hoverTranslate = number("Hover" + suffix, 0) != 0;
+    model.history.push_back(std::move(record));
+  }
+}
+
+} // namespace
+
 void RestoreTabs(const Settings& settings, TabModel& model) {
+  ReadHistory(settings, model);
   const long count = std::clamp(settings.GetInt("Count", 0), 0L, kMaxSavedTabs);
   const long savedActive = settings.GetInt("Active", 0);
   int restoredActive = 0;
@@ -336,23 +461,32 @@ void RestoreTabs(const Settings& settings, TabModel& model) {
     }
     Tab tab;
     tab.path = path;
-    tab.pdf = IsPdfFile(path);
-    tab.scroll = static_cast<double>(std::max(0L, settings.GetInt("Scroll" + suffix, 0)));
-    tab.collapsed = ParseSlugs(settings.Get("Collapsed" + suffix));
-    if (tab.pdf) {
-      const long zoom = settings.GetInt("PdfZoom" + suffix, kPdfFitWidth);
-      tab.pdfZoom = zoom == kPdfFitWidth || zoom == kPdfFitPage ? static_cast<int>(zoom) : ClampPdfZoom(zoom);
-      tab.pdfRotation = NormalRotation(settings.GetInt("PdfRotation" + suffix, 0));
+    tab.epub = epub::IsEpubFile(path);
+    tab.pdf = !tab.epub && IsPdfFile(path);
+    const bool recorded = std::any_of(model.history.begin(), model.history.end(),
+      [&](const DocumentRecord& record) { return SameFile(record.path, path); });
+    if (recorded) {
+      model.ApplyRecord(tab);
+    } else {
+      // Saved by a version before [History].
+      tab.folded = tab.epub && settings.GetInt("Folded" + suffix, 0) != 0;
+      tab.scroll = static_cast<double>(std::max(0L, settings.GetInt("Scroll" + suffix, 0)));
+      tab.collapsed = ParseSlugs(settings.Get("Collapsed" + suffix));
+      if (tab.pdf) {
+        tab.pdfZoom = ReadPdfZoom(settings.GetInt("PdfZoom" + suffix, kPdfFitWidth));
+        tab.pdfRotation = NormalRotation(settings.GetInt("PdfRotation" + suffix, 0));
+      }
     }
     model.tabs.push_back(std::move(tab));
   }
   if (!model.tabs.empty()) model.active = std::clamp(restoredActive, 0, static_cast<int>(model.tabs.size()) - 1);
 }
 
-void WriteSession(Settings& settings, const TabModel& model, const ViewState& view) {
+void WriteSession(Settings& settings, TabModel& model, const ViewState& view) {
   settings.EraseNumbered("File");
   settings.EraseNumbered("Scroll");
   settings.EraseNumbered("Collapsed");
+  settings.EraseNumbered("Folded");
   settings.EraseNumbered("PdfZoom");
   settings.EraseNumbered("PdfRotation");
   settings.SetInt("Count", static_cast<long>(model.tabs.size()));
@@ -366,17 +500,26 @@ void WriteSession(Settings& settings, const TabModel& model, const ViewState& vi
   settings.SetInt("PdfThumbnails", view.pdfThumbnails ? 1 : 0);
   settings.SetInt("PdfDarkPages", view.pdfDarkPages ? 1 : 0);
   settings.SetInt("PdfAnnotations", view.pdfAnnotations ? 1 : 0);
-  for (size_t i = 0; i < model.tabs.size(); ++i) {
+  settings.Erase("HoverTranslate");
+  for (size_t i = 0; i < model.tabs.size(); ++i) settings.Set("File" + std::to_string(i), model.tabs[i].path.string());
+
+  for (const auto& tab : model.tabs) model.Remember(tab, false);
+  Settings::Section records;
+  records["Count"] = std::to_string(model.history.size());
+  for (size_t i = 0; i < model.history.size(); ++i) {
+    const auto& record = model.history[i];
     const auto suffix = std::to_string(i);
-    const auto& tab = model.tabs[i];
-    settings.Set("File" + suffix, tab.path.string());
-    settings.SetInt("Scroll" + suffix, std::lround(std::max(0.0, tab.scroll)));
-    settings.Set("Collapsed" + suffix, JoinSlugs(tab.collapsed));
-    if (tab.pdf) {
-      settings.SetInt("PdfZoom" + suffix, tab.pdfZoom);
-      settings.SetInt("PdfRotation" + suffix, NormalRotation(tab.pdfRotation));
+    records["File" + suffix] = record.path.string();
+    records["Scroll" + suffix] = std::to_string(std::lround(std::max(0.0, record.scroll)));
+    if (IsPdfFile(record.path)) {
+      records["Zoom" + suffix] = std::to_string(record.pdfZoom);
+      records["Rotation" + suffix] = std::to_string(NormalRotation(record.pdfRotation));
     }
+    if (record.folded) records["Folded" + suffix] = "1";
+    if (!record.collapsed.empty()) records["Collapsed" + suffix] = JoinSlugs(record.collapsed);
+    records["Hover" + suffix] = record.hoverTranslate ? "1" : "0";
   }
+  settings.SetSection("History", std::move(records));
 }
 
 std::optional<WindowFrame> ReadWindowFrame(const Settings& settings) {
@@ -474,8 +617,9 @@ LinkAction ClassifyLink(std::u16string_view target, const fs::path& documentPath
     action.kind = LinkKind::Markdown;
     action.path = path;
     if (fragment != std::u16string_view::npos) action.fragment = std::u16string(target.substr(fragment));
-  } else if (extension == u".pdf") {
-    // Opens in a tab like Markdown; a PDF has no headings to jump to.
+  } else if (extension == u".pdf" || extension == u".epub") {
+    // Opens in a tab like Markdown; a PDF has no headings to jump to, and
+    // a book's own slugs are its contents places.
     action.kind = LinkKind::Markdown;
     action.path = path;
   } else if (IsPictureExtension(extension)) {

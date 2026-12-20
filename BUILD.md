@@ -18,6 +18,8 @@ Run `./build.sh --help` for the full set of options.
 - Xcode command line tools: `xcode-select --install`
 - Full Xcode, for `./build.sh --xcode` only
 - Network access on the first configure: CMake downloads MD4C
+- zlib, for EPUB books: macOS's own `libz` (found by `find_package(ZLIB)`;
+  on Linux install `zlib1g-dev` or your distribution's zlib headers)
 
 ## MD4C
 
@@ -55,15 +57,14 @@ Check the result with `lipo -info build/MacMR.app/Contents/MacOS/MacMR`;
 
 ## Application Icon
 
-The artwork is WinMDV's icon, unchanged:
+The artwork is WinMR's icon, unchanged:
 
-- `assets/macmr.svg` is a byte-for-byte copy of WinMDV's `src/winmdv.svg`.
+- `assets/macmr.svg` is a byte-for-byte copy of WinMR's `src/winmr.svg`.
   It is the master; do not edit it.
-- `assets/macmr.png` is that SVG rendered at 1024 x 1024 with librsvg:
-
-  ```bash
-  rsvg-convert -w 1024 -h 1024 assets/macmr.svg -o assets/macmr.png
-  ```
+- `assets/macmr.png` is that SVG rendered at 1024 x 1024, for example with
+  librsvg (`rsvg-convert -w 1024 -h 1024 assets/macmr.svg -o
+  assets/macmr.png`) or by drawing it with `NSImage` into a 1024 x 1024
+  bitmap, which needs no extra tools.
 
   It is committed, so a Mac build needs no SVG tools. Re-run the command
   only if the SVG changes.
@@ -73,6 +74,22 @@ At build time CMake makes `MacMR.iconset` from the PNG with `sips -z`
 included), packs it with `iconutil -c icns` into `MacMR.icns`, and copies
 that into `MacMR.app/Contents/Resources`. `Info.plist` names it as
 `CFBundleIconFile`. Both tools are part of macOS.
+
+## Dictionary
+
+The translation popup needs CC-CEDICT and jieba's word counts, which are not
+in the repository. `cmake/Dictionary.cmake` downloads them at configure time
+into `<build>/dictionary` (once; a stamp file remembers the version) from the
+URLs WinMR pins, with the same SHA-256 hashes: jieba's `dict.txt` must match
+(it is saved as `jieba_dict.txt`); MDBG republishes CC-CEDICT under the same
+URL, so a different hash only warns and the current file is used, as WinMR's
+`get-dependencies.ps1` does. `cedict_ts.u8` is unpacked from the zip, and
+both files go into `MacMR.app/Contents/Resources`. Set
+`WAVEDSP_DEPS_MIRROR` (environment) to a folder holding `cedict-<version>.zip` and
+`jieba-dict-<version>.txt` to build offline. If the download fails, or with
+`-DMACMR_DICTIONARY=OFF`, MacMR builds without them and simply offers no
+translation. The dictionary test (`macmr_dictionarytests`) then runs only on
+its small built-in sample.
 
 ## Running
 
@@ -112,11 +129,39 @@ build/MacMR.app/Contents/MacOS/MacMR --smoke-test --report smoke-pdf.txt build/s
 echo $?; cat smoke-pdf.txt
 ```
 
+With an EPUB book the smoke test also reports the contents (`contents`,
+`contents_top_level` after Collapse All), the pictures read from the book and
+drawn (`book_pictures_shown`, `book_pictures_drawn`), the book's fonts
+(`book_fonts`) and a jump through its first internal link (`book_link`):
+
+```bash
+build/MacMR.app/Contents/MacOS/MacMR --smoke-test --report smoke-epub.txt tests/data/book.epub
+echo $?; cat smoke-epub.txt
+```
+
+The test books in `tests/data` are made by
+`python3 tests/data/make_test_epubs.py` (standard library only).
+
 To make MacMR available from "Open With" in the Finder, copy it to
 `/Applications` (Launch Services registers it on first launch). It declares
-Markdown documents (`net.daringfireball.markdown`; `.md`, `.markdown`) and
-PDF documents (`com.adobe.pdf`) with the Viewer role at Alternate rank, so
-it never takes over the default editor or PDF viewer.
+Markdown documents (`net.daringfireball.markdown`; `.md`, `.markdown`), PDF
+documents (`com.adobe.pdf`) and EPUB books (`org.idpf.epub-container`;
+`.epub`) with the Viewer role at Alternate rank, so it never takes over the
+default editor, PDF viewer or Books.
+
+## macmr-convert
+
+The `macmr_convert` target builds `macmr-convert` (see README, "Converting
+books"); it is built with the app and copied into
+`MacMR.app/Contents/MacOS`:
+
+```bash
+build/MacMR.app/Contents/MacOS/macmr-convert ~/Books          # <name>.md beside each book
+build/MacMR.app/Contents/MacOS/macmr-convert -f -r ~/Books    # replace, and folders below
+```
+
+It needs ImageIO, so it is built on macOS only; `macmr_converttests` tests
+the portable part (`core/Convert.cpp`) everywhere.
 
 ## Portable Core on Linux
 
@@ -134,9 +179,10 @@ Without CMake:
 
 ```bash
 gcc -O2 -c <md4c>/src/md4c.c <md4c>/src/entity.c
-g++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -DMACMR_VERSION=\"1.0.0\" \
+g++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -DMACMR_VERSION=\"1.5.0\" \
     -I src -I <md4c>/src src/core/*.cpp tests/DocumentTests.cpp md4c.o entity.o \
-    -o DocumentTests && ./DocumentTests
+    -lz -o DocumentTests && ./DocumentTests
 ```
 
-(likewise `SettingsTests.cpp` and `TabModelTests.cpp`).
+(likewise `SettingsTests.cpp`, `TabModelTests.cpp`, `EpubTests.cpp` and
+`ConvertTests.cpp`; the last three need `-DMACMR_TEST_DATA=\"tests/data\"`).

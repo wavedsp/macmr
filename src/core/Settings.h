@@ -4,8 +4,9 @@
  *
  *  FILE:      core/Settings.h
  *
- *  PURPOSE:   A small INI reader and writer for the [MacMR] section of
- *             settings.ini, kept in ~/Library/Application Support/MacMR/.
+ *  PURPOSE:   A small INI reader and writer for settings.ini, kept in
+ *             ~/Library/Application Support/MacMR/: the [MacMR] section,
+ *             plus whole other sections such as [History].
  *             WinMDV keeps the same keys in %USERPROFILE%\.winmdv\
  *             settings.ini through the Win32 profile API; a plain file is
  *             used here rather than NSUserDefaults so the two viewers stay
@@ -54,12 +55,19 @@ public:
 
   const std::map<std::string, std::string>& Values() const { return values_; }
 
+  // Another section, such as "History", read or replaced as a whole. An
+  // empty section is left out of the file.
+  using Section = std::map<std::string, std::string>;
+  const Section& GetSection(const std::string& name) const;
+  void SetSection(const std::string& name, Section keys);
+
   // Parsing and formatting without a file, for the tests.
   static Settings Parse(const std::string& text);
   std::string Format() const;
 
 private:
   std::map<std::string, std::string> values_;
+  std::map<std::string, Section> sections_;
 };
 
 // The values a fresh profile starts with, as WinMDV's defaults.

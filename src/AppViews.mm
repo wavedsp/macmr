@@ -16,6 +16,7 @@
 #include "AppShared.h"
 
 #include "HelpWindow.h"
+#include "Translator.h"
 
 #include <algorithm>
 #include <cmath>
@@ -86,6 +87,11 @@ struct ChromeHot {
 // never lit.
 bool ToolAvailable(core::ToolCommand command, const State* state)
 {
+    // A book is read, not edited.
+    if (command == core::ToolCommand::Edit && state->model.active >= 0 &&
+        state->model.tabs[static_cast<size_t>(state->model.active)].epub) {
+        return false;
+    }
     return state->model.active >= 0 ||
            (command != core::ToolCommand::Edit && command != core::ToolCommand::Reload &&
             command != core::ToolCommand::Print);
@@ -543,6 +549,14 @@ constexpr NSRect kSidebarPagesLabel = {{94, 0}, {50, core::kContentsHeaderHeight
 - (BOOL)shouldDrawInsertionPoint
 {
     return NO;
+}
+
+// WinMR's reader menu: Translate, Copy, Select All, Translate on Hover.
+- (NSMenu*)menuForEvent:(NSEvent*)event
+{
+    MmrController* controller = self.controller;
+    MmrTranslator* translator = controller != nil ? controller->translator_ : nil;
+    return translator != nil ? [translator menuForEvent:event] : [super menuForEvent:event];
 }
 
 - (void)keyDown:(NSEvent*)event

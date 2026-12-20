@@ -1,5 +1,7 @@
 #include "../src/AppShared.h"
 #include "../src/HelpWindow.h"
+#include "../src/TranslatePopup.h"
+#include "../src/Translator.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -459,6 +461,140 @@ static void CheckPdf(NSWindow* window)
     CheckPdfCommands(window, folder);
 }
 
+// The reader's translation path with a small dictionary: an English word
+// shows its Chinese on hover, Chinese only when selected, and the menu
+// offers Translate with the word.
+static void CheckTranslation(NSWindow* window)
+{
+    State state;
+    MmrController* controller = [[MmrController alloc] initWithState:&state];
+    MmrReaderView* reader = [[MmrReaderView alloc] initWithFrame:NSMakeRect(0, 0, 500, 300)];
+    reader.string = @"Looking at 中国 now";
+    reader.editable = NO;
+    reader.selectable = YES;
+    reader.controller = controller;
+    window.contentView = reader;
+    [reader.layoutManager ensureLayoutForTextContainer:reader.textContainer];
+    controller->reader_ = reader;
+    controller->showingDocument_ = YES;
+    MmrTranslator* translator = [[MmrTranslator alloc] initWithController:controller reader:reader];
+    controller->translator_ = translator;
+    [translator useDictionary:std::make_shared<core::Dictionary>(
+        "看 看 [kan4] /to look at/to see/\n中國 中国 [Zhong1 guo2] /China/\n吃 吃 [chi1] /to eat/\n")];
+
+    CheckReader([translator translateAtIndex:2 hover:YES] && translator.popupVisible,
+                "hovering an English word shows a translation");
+    NSString* shown = translator.popup.shownText;
+    CheckReader([shown containsString:@"看"] && [shown containsString:@"kàn"] &&
+                [shown containsString:@"to look at"] && [shown containsString:@"Looking \u2192 look"],
+                "the popup shows headword, pinyin, senses and the word form");
+    CheckReader([translator dismiss] && !translator.popupVisible, "Esc closes the popup");
+
+    CheckReader(![translator translateAtIndex:11 hover:YES], "unselected Chinese is not translated on hover");
+    [reader setSelectedRange:NSMakeRange(11, 2)];
+    CheckReader([translator translateAtIndex:11 hover:YES], "selected Chinese is translated on hover");
+    shown = translator.popup.shownText;
+    CheckReader([shown containsString:@"中国"] && [shown containsString:@"Zhōng guó"] && [shown containsString:@"China"],
+                "the Chinese selection shows its pinyin and meaning");
+    [translator hide];
+
+    const NSRect word = [reader firstRectForCharacterRange:NSMakeRange(11, 1) actualRange:nullptr];
+    const NSPoint at = [window convertPointFromScreen:NSMakePoint(NSMidX(word), NSMidY(word))];
+    NSEvent* click = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:at modifierFlags:0 timestamp:0
+                                    windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
+    NSMenu* menu = [reader menuForEvent:click];
+    CheckReader(menu.numberOfItems == 6 && [[menu itemAtIndex:0].title isEqualToString:@"Translate \u201c中国\u201d"] &&
+                [menu itemAtIndex:0].enabled && [[menu itemAtIndex:2].title isEqualToString:@"Copy"] &&
+                [[menu itemAtIndex:3].title isEqualToString:@"Select All"] &&
+                [menu itemAtIndex:5].state == NSControlStateValueOff,
+                "the reader menu offers Translate, Copy, Select All and Translate on Hover (off at first)");
+    controller->translator_ = nil;
+    window.contentView = nil;
+}
+
+// A book drawn as the reader draws it: its RTF read by AppKit and its
+// pictures attached from inside the book. With MACMR_RENDER_DIR set, the
+// page is also written there as a PNG, for a look at it.
+static NSTextView* RenderBook(MmrController* controller, core::Tab& tab, const fs::path& path, CGFloat width)
+{
+    tab = core::Tab{};
+    tab.path = path;
+    tab.epub = true;
+    core::RenderOptions options;
+    options.widthTwips = static_cast<int>(width * 20);
+    options.theme = core::Theme::AyuLight;
+    core::Refresh(tab, false, options, BookFontCheck());
+    NSTextView* view = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, width, 100)];
+    view.verticallyResizable = YES;
+    view.textContainer.lineFragmentPadding = 0;
+    NSData* rtf = [NSData dataWithBytes:tab.document.rtf.data() length:tab.document.rtf.size()];
+    [view.textStorage setAttributedString:[[NSAttributedString alloc] initWithRTF:rtf documentAttributes:NULL]];
+    core::LocatePositions(tab.document, U16(view.textStorage.string));
+    [controller attachPictures:tab.document path:tab.path book:tab.book.get() to:view.textStorage width:width zoom:1.0];
+    [view.layoutManager ensureLayoutForTextContainer:view.textContainer];
+    [view sizeToFit];
+    if (const char* folder = std::getenv("MACMR_RENDER_DIR")) {
+        NSBitmapImageRep* bitmap = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
+        [view cacheDisplayInRect:view.bounds toBitmapImageRep:bitmap];
+        const fs::path png = fs::path(folder) / path.filename().replace_extension(".png");
+        [[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:NsUtf8(png.string())
+                                                                                   atomically:YES];
+    }
+    return view;
+}
+
+static NSArray<NSTextAttachment*>* Attachments(NSTextStorage* storage)
+{
+    NSMutableArray<NSTextAttachment*>* found = [NSMutableArray array];
+    [storage enumerateAttribute:NSAttachmentAttributeName inRange:NSMakeRange(0, storage.length) options:0
+                     usingBlock:^(id value, NSRange range, BOOL* stop) {
+                         (void)range;
+                         (void)stop;
+                         if ([value isKindOfClass:[NSTextAttachment class]]) [found addObject:value];
+                     }];
+    return found;
+}
+
+// An EPUB opens with its contents, its pictures from inside the book (a
+// glyph picture at its em size) and its fonts.
+static void CheckBook()
+{
+    State state;
+    MmrController* controller = [[MmrController alloc] initWithState:&state];
+    const fs::path data = MACMR_TEST_DATA;
+    core::Tab tab;
+    NSTextView* view = RenderBook(controller, tab, data / "book.epub", 500);
+    NSString* text = view.textStorage.string;
+    CheckReader(tab.document.headings.size() == 6 && tab.document.headings[0].title == u"Chapter One" &&
+                [[text substringWithRange:NSMakeRange(static_cast<NSUInteger>(tab.document.headings[0].position), 11)]
+                    isEqualToString:@"Chapter One"], "a book opens with its contents at their headings");
+    NSArray<NSTextAttachment*>* pictures = Attachments(view.textStorage);
+    CheckReader(pictures.count == 2 && pictures[0].image != nil &&
+                NSWidth(pictures[0].bounds) == PixelSize(pictures[0].image).width,
+                "a book's picture comes from inside it");
+    const NSSize pixels = PixelSize(pictures[1].image);
+    CheckReader(NSWidth(pictures[1].bounds) == std::round(0.8 * 12) &&
+                NSHeight(pictures[1].bounds) == std::round(0.8 * 12 * pixels.height / pixels.width),
+                "a glyph picture is drawn at its em size");
+
+    view = RenderBook(controller, tab, data / "fonts.epub", 500);
+    text = view.textStorage.string;
+    const auto family = [&](NSString* word) {
+        const NSRange at = [text rangeOfString:word];
+        NSFont* font = at.location == NSNotFound ? nil
+                                                 : [view.textStorage attribute:NSFontAttributeName atIndex:at.location
+                                                                effectiveRange:NULL];
+        return font.familyName ?: @"";
+    };
+    CheckReader([family(@"Quoted") isEqualToString:@"Georgia"] && [family(@"aside") isEqualToString:@"Courier New"] &&
+                [family(@"typed") isEqualToString:@"Courier New"], "a book's fonts are used when installed");
+    CheckReader(![family(@"Missing") isEqualToString:@"Georgia"] && ![family(@"Missing") isEqualToString:@"Courier New"],
+                "a missing font falls back to the body font");
+    if (const char* extra = std::getenv("MACMR_RENDER_BOOK")) {
+        RenderBook(controller, tab, extra, 600);
+    }
+}
+
 int main()
 {
     @autoreleasepool {
@@ -517,6 +653,8 @@ int main()
         CheckHelp(window);
         CheckReaderLayout();
         CheckPdf(window);
-        std::cout << "Reader caret, help and PDF tests passed.\n";
+        CheckTranslation(window);
+        CheckBook();
+        std::cout << "Reader caret, help, PDF, translation and book tests passed.\n";
     }
 }

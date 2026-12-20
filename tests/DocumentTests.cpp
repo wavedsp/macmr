@@ -17,6 +17,7 @@
  ************************************************************************/
 
 #include "core/MdDocument.h"
+#include "core/PlainText.h"
 #include "TestSupport.h"
 
 #include <fstream>
@@ -269,6 +270,17 @@ void TestFiles() {
   const auto legacy = ReadMarkdown(temporary, encoding);
   Check(StartsWith(legacy, "# caf") && encoding == Encoding::Legacy, "Legacy fallback opens the file");
   Check(legacy == "# caf\xc3\xa9\n", "Windows-1252 fallback");
+  write("# \xd6\xd0\xce\xc4\r\n\xb5\xda\xd2\xbb\xd5\xc2\xa3\xac\xbf\xaa\xca\xbc\xa1\xa3\r\n");
+  encoding = Encoding::Unknown;
+  Check(ReadMarkdown(temporary, encoding) == "# 中文\r\n第一章，开始。\r\n" && encoding == Encoding::Gb18030,
+    "GBK text decodes as GB18030");
+  write("\xa3\xa0\xa3\xa0\xd6\xd0\xce\xc4\xa1\xa3\r\n");
+  Check(read() == "\u3000\u3000中文。\r\n", "GBK A3 A0 indent is a full-width space");
+  write("Les caf\xe9s, l'\xe9l\xe8ve et la for\xeat\n");
+  encoding = Encoding::Unknown;
+  Check(ReadMarkdown(temporary, encoding) == "Les caf\xc3\xa9s, l'\xc3\xa9l\xc3\xa8ve et la for\xc3\xaat\n" &&
+    encoding == Encoding::Legacy, "Accented Windows-1252 text is not taken for GBK");
+  Check(Throws([] { DecodeGb18030("\xd6"); }), "Truncated GB18030 refused");
   write("# caf\xe9");
   Check(StartsWith(read(), "# caf"), "Legacy file ending in a UTF-8 lead byte opens on first load");
   write("# \xe4\xb8\xad\xe6\x96");
@@ -377,6 +389,147 @@ void TestFeatures() {
   Check(PredictedPosition(map, top) == static_cast<long>(map.text.find(u"First")), "Native to predicted position");
 }
 
+/*****************************************************************************
+ * TestPlainText
+ *
+ * WinMR's .txt checks: chapter headings line for line, books converted
+ * whole, and a paragraph per line unless the text is hard wrapped.
+ *
+ *****************************************************************************/
+void TestPlainText() {
+  Check(ChapterRank(u"第一卷 风起") == 1 && ChapterRank(u"第三章 抉择") == 2 && ChapterRank(u"第二节") == 3 &&
+    ChapterRank(u"序言") == 2 && ChapterRank(u"Chapter IV") == 2 && ChapterRank(u"Part One") == 1 &&
+    ChapterRank(u"Epilogue") == 2, "Chapter ranks");
+  Check(!ChapterRank(u"第一章讲的是定陵。") && !ChapterRank(u"1. 第一章 抉择") && !ChapterRank(u"chapter 3") &&
+    !ChapterRank(u"Chapter 3 was written later."), "Text is not a chapter");
+  // Plain text books get headings from their chapter lines, line for line.
+  const auto book = AddChapterHeadings(
+    "风雪定陵\r\n\r\n目录\r\n1. 第一章 抉择\r\n2. 第二章 迷雾\r\n\r\n序言\r\n\u3000\u3000正文。\r\n"
+    "\u3000第一章 抉择\r\n第一章讲的是定陵。\r\n第二章　迷雾\r\n正文\r\n往事如烟（代跋）\r\n");
+  Check(book == "# 风雪定陵\r\n\r\n## 目录\r\n1. 第一章 抉择\r\n2. 第二章 迷雾\r\n\r\n## 序言\r\n\u3000\u3000正文。\r\n"
+    "## 第一章 抉择\r\n第一章讲的是定陵。\r\n## 第二章　迷雾\r\n正文\r\n## 往事如烟（代跋）\r\n", "Chinese chapter headings");
+  const auto parts = RenderMarkdown(AddChapterHeadings(
+    "A long first line that is a sentence rather than a title of the book.\n\nPart One\n\nChapter 1\nText.\n"
+    "Chapter 2 is mentioned here\n\nCHAPTER II. The Road\n\nChapter 3 was written later.\n"));
+  Check(parts.headings.size() == 3 && parts.headings[0].title == u"Part One" && parts.headings[0].level == 1 &&
+    parts.headings[1].title == u"Chapter 1" && parts.headings[1].level == 2 &&
+    parts.headings[2].title == u"CHAPTER II. The Road" && parts.headings[2].level == 2, "English chapter headings");
+  for (const auto* unchanged : {"# Notes\n\nChapter 1\n\nChapter 2\n", "Title\n\nChapter 1\n\nText.\n",
+    "```\nChapter 1\n\nChapter 2\n```\n", "目录\n\n1. 买菜\n\n2. 做饭\n\n3. 洗碗\n", "书\n\n1.开始\n\n3.结束\n\n4.后来\n"})
+    Check(AddChapterHeadings(unchanged) == unchanged, "Text kept as it is");
+  // Chapters numbered 1, 2, 3 after a blank line; a contents list is not.
+  Check(AddChapterHeadings("1.汉者　2.豺狼　3.英雄\n1.汉者\n\n1.“犯强汉者，虽远必诛！”\n——副题\n正文。\n\n"
+    "2.豺狼当道　安问狐狸\n正文。\n\n3.英雄一跌千古恨\n正文。\n\n5.不在其中\n") ==
+    "1.汉者　2.豺狼　3.英雄\n1.汉者\n\n# 1.“犯强汉者，虽远必诛！”\n——副题\n正文。\n\n# 2.豺狼当道　安问狐狸\n正文。\n\n"
+    "# 3.英雄一跌千古恨\n正文。\n\n5.不在其中\n", "Numbered Chinese chapters");
+
+  // A place in the headed text is a place in the file: rewritten lines
+  // shift the UTF-16 offset, and a place on one goes to its start.
+  std::vector<LineEdit> edits;
+  const std::string file = "书\n\n\u3000第一章 甲\n正文\n第二章 乙\n尾\n";
+  const auto headed = AddChapterHeadings(file, edits);
+  Check(headed == "# 书\n\n## 第一章 甲\n正文\n## 第二章 乙\n尾\n" && edits.size() == 3 && edits[1].line == 3 &&
+    edits[1].removed == 6 && edits[1].added == 8, "Rewritten lines noted");
+  const auto inFile = [&](std::string_view text) {
+    return FilePlace(LocateSource(headed, headed.find(text)), edits);
+  };
+  const auto body = inFile("尾");
+  Check(body.line == 6 && body.column == 1 && body.offset == static_cast<long>(FromUtf8(file).find(u'尾')),
+    "Place after headings found in the file");
+  const auto title = inFile("乙");
+  Check(title.line == 5 && title.column == 1 && title.offset == static_cast<long>(FromUtf8(file).find(u"第二章")),
+    "Place on a heading line goes to its start");
+
+  // Book conversion: a contents list whose titles come again, parts "(2)".
+  const auto filler = [](int lines) {
+    std::string text;
+    for (int i = 0; i < lines; ++i) {
+      text += "\u3000\u3000正文" + std::to_string(i);
+      for (int k = 0; k < i % 5 * 6; ++k) text += "长";
+      text += "。\n";
+    }
+    return text;
+  };
+  const auto contents = PlainTextToMarkdown(
+    "目录：\n1、混乱年代\n2、寂寂江山\n3、潘岳一县花\n4、历史中国\n\n混乱年代　　文 / 梅毅\n" + filler(5) +
+    "寂寂江山(1)\n" + filler(5) + "寂寂江山(2)\n" + filler(5) + "潘岳一县花\n" + filler(5) +
+    "历史中国很大\n" + filler(5), u"书");
+  Check(StartsWith(contents, "# 书\n\n## 目录：\n\n1、混乱年代\\\n2、寂寂江山\\\n3、潘岳一县花\\\n4、历史中国\n\n"
+    "## 混乱年代　　文 / 梅毅\n\n正文0。\n\n正文1长") &&
+    contents.find("\n## 寂寂江山(1)\n") != std::string::npos && contents.find("\n### 寂寂江山(2)\n") != std::string::npos &&
+    contents.find("\n## 潘岳一县花\n") != std::string::npos && contents.find("#  历史中国很大") == std::string::npos &&
+    contents.find("\n历史中国很大\n") != std::string::npos, "Contents titles found in the book");
+  // Series numbering the same words, with or without a prefix, spread
+  // through the book; another line naming one is its part.
+  const auto series = PlainTextToMarkdown(
+    "煮酒之一 东晋\n" + filler(8) + "煮酒之二 匈奴\n" + filler(8) + "二读，煮酒之二（下）\n" + filler(8) +
+    "煮酒之三 鲜卑\n" + filler(8) + "列表之一\n列表之二\n列表之三\n" + filler(2));
+  Check(series.find("## 煮酒之一 东晋\n") != std::string::npos && series.find("## 煮酒之三 鲜卑\n") != std::string::npos &&
+    series.find("### 二读，煮酒之二（下）\n") != std::string::npos && series.find("#  列表") == std::string::npos &&
+    series.find("\n列表之二\n") != std::string::npos, "Chapter series");
+  const auto numbered = PlainTextToMarkdown(
+    "1壮丽的废墟——回望元朝\n\n" + filler(8) + "2泥足的巨人\n\n" + filler(8) + "3经济危机下的帝国\n\n" + filler(8) +
+    "这年他有2匹马\n");
+  Check(numbered.find("## 1壮丽的废墟——回望元朝\n") != std::string::npos &&
+    numbered.find("## 3经济危机下的帝国\n") != std::string::npos &&
+    numbered.find("\n这年他有2匹马") != std::string::npos, "Chapters numbered without a dot");
+  // Hard wrapped paragraphs are joined; dashed titles, with a subtitle line.
+  std::string wrappedBook;
+  const std::string row = "汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉";
+  for (int part = 0; part < 3; ++part) {
+    wrappedBook += part ? "\u3000\u3000――副题" + std::to_string(part) + "\n" : "\u3000\u3000甲乙丙丁\n\u3000\u3000——副题0\n";
+    for (int i = 0; i < 3; ++i) wrappedBook += "\u3000\u3000" + row + "\n" + row + "\n" + row + "。\n";
+  }
+  const auto joined = PlainTextToMarkdown(wrappedBook);
+  Check(StartsWith(joined, "## 甲乙丙丁——副题0\n\n" + row + row + row + "。\n\n") &&
+    joined.find("\n## ――副题2\n") != std::string::npos && joined.find("\n——副题0") == std::string::npos,
+    "Hard wrapped book with dashed titles");
+  // An EPUB book with headings of its own: those found are its parts.
+  const auto epub = AddParagraphChapters(
+    "# 书\n\n## 第一章\n\n追捕 （1）\n\n" + std::string(30, 'x') + "\n\n追捕（2）\n\n" + "a\n\nb\n\nc\n\nd\n\ne\n\n"
+    "## 第二章\n\n## 第三章\n\n追捕（3）\n\n文\n");
+  Check(epub.find("\n### 追捕 （1）\n") != std::string::npos && epub.find("\n#### 追捕（2）\n") != std::string::npos &&
+    epub.find("\n#### 追捕（3）\n") != std::string::npos, "Paragraph chapters under the book's own headings");
+  Check(DecodeHtmlEntity("&amp;") == u"&" && DecodeHtmlEntity("&#160;") == u"\u00a0" &&
+    DecodeHtmlEntity("&#x1F600;") == u"\U0001F600" && DecodeHtmlEntity("&nosuch;") == u"&nosuch;", "HTML entities");
+
+  Check(IsPlainText("book.TXT") && !IsPlainText("book.md"), "Plain text detection");
+  // Plain text keeps a paragraph per line, but joins hard-wrapped lines.
+  const auto plain = [](const std::string& text) {
+    RenderOptions options;
+    options.plainText = true;
+    return NativeText(RenderMarkdown(text, options));
+  };
+  Check(plain("\u3000\u3000第一段。\r\n第二段。\r\n\u3000\u3000第三段。\r\nOne *em\r\nphasis*\r\n").find(
+    u"\u3000\u3000第一段。\n第二段。\n\u3000\u3000第三段。\nOne em phasis") != std::u16string::npos,
+    "A paragraph per line of plain text, never inside a span");
+  std::string wrapped, wrappedChinese;
+  for (int i = 0; i < 10; ++i) {
+    wrapped += "This line of the book was wrapped at seventy columns by its editor\r\n";
+    wrappedChinese += "这一行文字被编辑按照三十个字的宽度折行了以便在终端里阅读方便\r\n";
+  }
+  wrapped += "  An indented line.\r\n";
+  const auto english = plain(wrapped);
+  Check(english.find(u"editor This line") != std::u16string::npos &&
+    english.find(u"editor\n  An indented") == std::u16string::npos &&
+    english.find(u"editor\nAn indented") != std::u16string::npos, "Hard-wrapped text joined, an indented line apart");
+  RenderOptions txt;
+  txt.plainText = true;
+  const auto indented = RenderMarkdown("\xe2\x80\x94\xe2\x80\x94\xe5\xba\x8f\r\n\r\n    至于我自己。\r\n\r\n\t第二段。\r\n", txt);
+  Check(indented.codeBlocks.empty() && NativeText(indented).find(u"至于我自己。") != std::u16string::npos,
+    "Paragraphs indented with spaces or a tab are not code in plain text");
+  Check(!RenderMarkdown("Text\n\n    code\n").codeBlocks.empty(), "Indented code still in Markdown");
+  Check(plain(wrappedChinese).find(u"方便这一行") != std::u16string::npos, "Wrapped Chinese joined with no space");
+  Check(NativeText(RenderMarkdown("One\nTwo\n")).find(u"One Two") != std::u16string::npos, "Markdown lines still join");
+  // Each line of a .txt file still leads back to its own line.
+  const std::string lines = "第一段。\n第二段。\n第三段。\n";
+  RenderOptions options;
+  options.plainText = true;
+  const auto byLine = RenderMarkdown(lines, options);
+  const auto at = static_cast<long>(byLine.text.find(u"第三段"));
+  Check(LocateSource(lines, SourceOffset(byLine, lines, at)).line == 3, "Plain text line maps to the file");
+}
+
 } // namespace
 
 int main() {
@@ -388,8 +541,9 @@ int main() {
     TestFiles();
     TestUrlsAndSlugs();
     TestFeatures();
+    TestPlainText();
     std::cout << "PASS: RTF rendering, Markdown formatting, headings, links, Unicode, encodings, escaping, "
-      "front matter, emoji, code colouring and pictures\n";
+      "front matter, emoji, code colouring, pictures and plain text books\n";
   } catch (const std::exception& error) {
     std::cerr << "FAIL: " << error.what() << "\n";
     return 1;

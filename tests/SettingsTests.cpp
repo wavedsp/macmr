@@ -105,14 +105,22 @@ void TestSessionKeys() {
   view.tocVisible = false;
   view.theme = Theme::AyuLight;
   view.textScale = 140;
+  model.tabs[1].hoverTranslate = true;
   Settings settings;
+  settings.SetInt("HoverTranslate", 1);
+  settings.SetInt("Scroll2", 5);
   settings.Set("File7", "stale");
   WriteSession(settings, model, view);
   WriteWindowFrame(settings, {40, 60, 1100, 760});
   Check(settings.GetInt("Count", 0) == 3 && settings.GetInt("Active", 0) == 1, "Count and active");
   Check(settings.Get("Theme") == "light" && settings.GetInt("TocVisible", 1) == 0, "View state");
-  Check(settings.GetInt("Scroll1", 0) == 813, "Scroll rounded to whole points");
-  Check(!settings.Has("File7"), "Stale tab entries erased");
+  Check(!settings.Has("File7") && !settings.Has("Scroll2") && !settings.Has("HoverTranslate"),
+    "Stale and older per-tab entries erased");
+  const auto& history = settings.GetSection("History");
+  Check(history.at("Count") == "3" && history.at("File0") == model.tabs[1].path.string(),
+    "The selected document is the most recently used");
+  Check(history.at("Scroll0") == "813" && history.at("Hover0") == "1" && history.at("Hover1") == "0",
+    "Scroll rounded to whole points, hover per document");
 
   // Round trip through a file, then drop a file and restore.
   settings.Save(scratch.Path() / "settings.ini");
@@ -123,9 +131,22 @@ void TestSessionKeys() {
   Check(restored.tabs.size() == 2, "Missing file dropped");
   Check(restored.active == 0 && restored.tabs[0].path == model.tabs[1].path, "Active index follows the survivors");
   Check(restored.tabs[0].scroll == 813 && restored.tabs[0].collapsed == model.tabs[1].collapsed, "Scroll and folding");
+  Check(restored.tabs[0].hoverTranslate && !restored.tabs[1].hoverTranslate, "Translate on Hover per document");
+  Check(restored.history.size() == 3, "A missing file keeps its record");
   const auto restoredView = ReadViewState(loaded);
   Check(restoredView.sidebarWidth == 333 && !restoredView.tocVisible && restoredView.theme == Theme::AyuLight &&
     restoredView.textScale == 140, "View restored");
+
+  // Settings of a version before [History] still restore their tabs.
+  Settings old;
+  old.SetInt("Count", 1);
+  old.Set("File0", files[2].string());
+  old.SetInt("Scroll0", 77);
+  old.Set("Collapsed0", "a");
+  TabModel migrated;
+  RestoreTabs(old, migrated);
+  Check(migrated.tabs.size() == 1 && migrated.tabs[0].scroll == 77 && migrated.tabs[0].collapsed.count(u"a") &&
+    !migrated.tabs[0].hoverTranslate, "Older per-tab keys migrated");
   const auto frame = ReadWindowFrame(loaded);
   Check(frame && frame->left == 40 && frame->top == 60 && frame->width == 1100 && frame->height == 760, "Window frame");
   Check(!ReadWindowFrame(Settings()), "No frame without keys");

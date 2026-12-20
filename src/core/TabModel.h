@@ -22,11 +22,14 @@
 
 #pragma once
 
+#include "core/Epub.h"
 #include "core/MdDocument.h"
+#include "core/PlainText.h"
 #include "core/Settings.h"
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -44,6 +47,8 @@ constexpr size_t kTabsPerRow = 10;
 constexpr size_t kMaxContents = 2000;
 // Older WinMDV sessions could hold 100 tabs; nothing past that is read.
 constexpr long kMaxSavedTabs = 100;
+// Documents remembered in settings.ini's [History], open or not.
+constexpr size_t kMaxHistory = 200;
 
 // ===== Tabs =====
 
@@ -61,6 +66,7 @@ std::optional<FileStamp> StampOf(const std::filesystem::path& path);
 struct Tab {
   std::filesystem::path path;
   std::string source;               // UTF-8 Markdown of the last good read
+  std::vector<LineEdit> sourceEdits; // chapter lines of a .txt file made headings in `source`
   Document document;
   Encoding encoding = Encoding::Unknown;
   FileStamp stamp;
@@ -84,6 +90,29 @@ struct Tab {
   // rotation added to its pages (0, 90, 180 or 270); both are saved.
   int pdfZoom = 0;
   int pdfRotation = 0;
+  // An EPUB book, read into Markdown (`source` is book->markdown); its
+  // table of contents replaces the headings. `folded` is set once the
+  // contents have been folded to the top level on first opening, and is
+  // saved, so the reader's own folding is kept from then on.
+  bool epub = false;
+  std::shared_ptr<const epub::Book> book;
+  bool folded = false;
+  // Resting the mouse on a word shows its translation; per document, off
+  // for a document never opened before.
+  bool hoverTranslate = false;
+};
+
+// What a document remembers in [History] once it has been opened, kept
+// after its tab is closed: where it was being read, its contents folding,
+// a PDF's zoom and rotation, and its own Translate on Hover.
+struct DocumentRecord {
+  std::filesystem::path path;
+  double scroll = 0;
+  int pdfZoom = 0;
+  int pdfRotation = 0;
+  bool folded = false;
+  std::set<std::u16string> collapsed;
+  bool hoverTranslate = false;
 };
 
 // A ".pdf" file (any letter case), or one that starts with "%PDF-".
@@ -97,11 +126,16 @@ public:
   int active = -1;
   // Files turned away by the tab limit since the last TakeRefused.
   std::vector<std::filesystem::path> refused;
+  // The documents' records, most recently used first. Opening, selecting
+  // or closing a tab moves its document to the front; past kMaxHistory the
+  // oldest records go, but never one of an open tab.
+  std::vector<DocumentRecord> history;
 
   // Selects the file's tab, adding one if needed. The path is made absolute
   // and canonical, and an existing tab for the same file (another spelling,
   // other letter case on a case-insensitive volume, a hard link) is reused.
-  // At kMaxTabs a new file goes to `refused` instead.
+  // At kMaxTabs a new file goes to `refused` instead. A new tab takes its
+  // document's record from `history`.
   AddOutcome Add(const std::filesystem::path& input);
   void Close(int index);
   void Select(int index);
@@ -111,6 +145,13 @@ public:
   Tab* Current();
   const Tab* Current() const;
   std::vector<std::filesystem::path> TakeRefused();
+
+  // The tab takes its document's record, if there is one.
+  void ApplyRecord(Tab& tab) const;
+  // Stores the tab's state in its record; `used` also moves the record to
+  // the front, otherwise a new record goes to the front and an existing
+  // one stays in place.
+  void Remember(const Tab& tab, bool used = true);
 };
 
 // True when the file's stamp has moved on from the tab's. A file that
@@ -123,7 +164,33 @@ bool HasChanged(const Tab& tab);
 // leaves the tab's last good document untouched. On a first load the stamp
 // is taken before reading, so a file that fails is retried only once it
 // changes, not on every poll.
-void Refresh(Tab& tab, bool reload, const RenderOptions& options);
+// An EPUB is read with `fonts` (see Epub.h) and drawn with the book's
+// fonts and pictures.
+void Refresh(Tab& tab, bool reload, const RenderOptions& options, const epub::FontCheck& fonts = {});
+
+// ===== Books =====
+
+// The reader position Markdown byte `offset` is expected at: the start of
+// the first run of text at or after it.
+long ReaderPosition(const Document& document, size_t offset);
+
+// Renders with a book's pictures ("epub-picture:N") and fonts. `book` is
+// kept alive by the picture check; `options.fonts` points into it.
+void UseBook(const std::shared_ptr<const epub::Book>& book, RenderOptions& options);
+
+// A book with a table of contents lists it in the sidebar instead of the
+// headings of its text. Slugs are the entry's place, "2.1.3", so folding
+// is remembered by place.
+void ApplyContents(Document& document, const epub::Book& book);
+
+// The slugs of every listed heading that has children: the whole outline
+// folded to its top level.
+std::set<std::u16string> ParentSlugs(const Document& document, size_t limit = kMaxContents);
+
+// Where a link within a book ("#epub-N") leads in the reader, using the
+// difference found for the nearest contents entry at or above it; -1 when
+// the link is not one or its target is not in the book.
+long BookLinkPosition(const Tab& tab, std::u16string_view target);
 
 // ===== Messages =====
 
@@ -190,14 +257,18 @@ struct ViewState {
 
 ViewState ReadViewState(const Settings& settings);
 
-// Lists the saved tabs without loading them; each loads when first shown.
-// Files that have gone are dropped quietly, the active index follows the
-// survivors, and files beyond kMaxTabs land in `model.refused`.
+// Reads [History] into `model.history`, then lists the saved tabs without
+// loading them; each loads when first shown and takes its record. Files
+// that have gone are dropped quietly, the active index follows the
+// survivors, and files beyond kMaxTabs land in `model.refused`. Per-tab
+// keys of an older [MacMR] section are used for a tab without a record.
 void RestoreTabs(const Settings& settings, TabModel& model);
 
-// Writes Count, Active, the view state and File/Scroll/Collapsed for every
-// tab, and erases entries left over from a longer session.
-void WriteSession(Settings& settings, const TabModel& model, const ViewState& view);
+// Writes Count, Active, the view state and File for every tab into
+// [MacMR], erasing entries left over from a longer session or an older
+// version, and every record into [History] after remembering the open
+// tabs' current state.
+void WriteSession(Settings& settings, TabModel& model, const ViewState& view);
 
 // Window frame in screen points, top measured down from the top of the
 // main screen as WinMDV's Top is.
@@ -230,7 +301,7 @@ struct LinkAction {
 // A document can come from anywhere, so a link is never handed to the
 // system blindly. Web and mail links go to the browser; anything else must
 // be a path relative to the document (or absolute): Markdown and PDF open
-// in a tab, a picture in the default viewer, and everything else, other URL
+// (and EPUB) in a tab, a picture in the default viewer, and everything else, other URL
 // schemes included, is ignored.
 LinkAction ClassifyLink(std::u16string_view target, const std::filesystem::path& documentPath);
 

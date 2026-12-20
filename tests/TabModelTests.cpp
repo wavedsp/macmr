@@ -18,6 +18,7 @@
 #include "core/TabModel.h"
 #include "TestSupport.h"
 
+#include <algorithm>
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -170,6 +171,23 @@ void TestRefresh() {
   Check(pictured.document.pictures.size() == 1 && pictured.document.pictures[0].target == u"img/a%20b.png",
     "Only the local picture is drawn");
   Check(PictureFile(u"img/a%20b.png", pictured.path) == scratch.Path() / "img" / "a b.png", "Picture file resolved");
+
+  // A .txt novel gets chapter headings and a paragraph per line; the same
+  // text in a .md file stays Markdown.
+  const std::string novel = "书名\n\n第一章 开始\n第一行。\n第二行。\n第二章 结束\n尾。\n";
+  Tab text;
+  text.path = scratch.Path() / "novel.TXT";
+  Write(text.path, novel);
+  Refresh(text, false, RenderOptions{});
+  Check(text.document.headings.size() == 3 && text.document.headings[1].title == u"第一章 开始" &&
+    text.document.headings[1].level == 2 && text.sourceEdits.size() == 3, "Plain text chapter headings");
+  Check(text.document.text.find(u"第一行。\n第二行。") != std::u16string::npos, "Plain text lines are paragraphs");
+  Tab markdown;
+  markdown.path = scratch.Path() / "novel.md";
+  Write(markdown.path, novel);
+  Refresh(markdown, false, RenderOptions{});
+  Check(markdown.document.headings.empty() && markdown.sourceEdits.empty() &&
+    markdown.document.text.find(u"第一行。 第二行。") != std::u16string::npos, "Markdown is unchanged");
 }
 
 void TestLinks() {
@@ -271,7 +289,9 @@ void TestPdf() {
   view.pdfAnnotations = false;
   Settings saved;
   WriteSession(saved, model, view);
-  Check(!saved.Has("PdfZoom0") && saved.Has("PdfZoom1"), "Only PDF tabs save a zoom");
+  auto records = saved.GetSection("History");
+  // Neither tab was selected again, so the later-added PDF leads.
+  Check(records.count("Zoom0") && !records.count("Zoom1"), "Only PDF documents save a zoom");
   TabModel again;
   RestoreTabs(saved, again);
   Check(again.tabs[1].pdfZoom == 250 && again.tabs[1].pdfRotation == 270 && again.tabs[0].pdfZoom == kPdfFitWidth,
@@ -279,15 +299,77 @@ void TestPdf() {
   const ViewState back = ReadViewState(saved);
   Check(back.pdfLayout == 3 && back.pdfBook && back.pdfThumbnails && back.pdfDarkPages && !back.pdfAnnotations,
     "PDF view settings restored");
-  saved.SetInt("PdfZoom1", -1);
-  saved.SetInt("PdfRotation1", 91);
+  records["Zoom0"] = "-1";
+  records["Rotation0"] = "91";
+  saved.SetSection("History", records);
   saved.SetInt("PdfLayout", 9);
   RestoreTabs(saved, again = TabModel{});
   Check(again.tabs[1].pdfZoom == kPdfFitPage && again.tabs[1].pdfRotation == 90 && ReadViewState(saved).pdfLayout == 3,
     "Odd PDF settings are tamed");
-  saved.SetInt("PdfZoom1", 4);
+  records["Zoom0"] = "4";
+  saved.SetSection("History", records);
   RestoreTabs(saved, again = TabModel{});
   Check(again.tabs[1].pdfZoom == kMinPdfZoom, "Saved PDF zoom clamped");
+}
+
+/*****************************************************************************
+ * TestBook
+ *
+ * An EPUB tab: its table of contents becomes the headings with place
+ * slugs, the contents fold to the top level once (and stay as the reader
+ * leaves them, across sessions), links within the book find their place,
+ * and a re-render keeps the contents.
+ *
+ *****************************************************************************/
+void TestBook() {
+  const macmr::test::ScratchDir scratch("macmr-book");
+  const fs::path book = scratch.Path() / "Book.EPUB";
+  fs::copy_file(fs::path(MACMR_TEST_DATA) / "book.epub", book);
+  TabModel model;
+  model.Add(book);
+  Tab& tab = model.tabs[0];
+  Check(tab.epub && !tab.pdf, "EPUB tab");
+  Refresh(tab, false, RenderOptions{});
+  Check(tab.book && tab.source == tab.book->markdown && tab.document.headings.size() == 6, "Book contents as headings");
+  const char16_t* slugs[] = {u"1", u"1.1", u"1.2", u"2", u"2.1", u"2.2"};
+  for (size_t i = 0; i < 6; ++i) Check(tab.document.headings[i].slug == slugs[i], "Place slugs");
+  Check(tab.document.headings[0].title == u"Chapter One" && tab.document.headings[3].level == 1, "Entry kept");
+  Check(tab.folded && tab.collapsed == std::set<std::u16string>{u"1", u"2"}, "Folded to the top level");
+  Check(tab.document.pictures.size() == 2 && tab.document.pictures[1].emWidth == 0.8, "Book pictures drawn");
+  Check(DocumentStatus(tab) == book.string() + "  |  The Test Book  |  6 contents entries", "Book status");
+
+  // The link "the table" leads to the "A Table" entry.
+  const auto link = std::find_if(tab.document.links.begin(), tab.document.links.end(),
+    [](const Link& candidate) { return candidate.label == u"the table"; });
+  Check(link != tab.document.links.end(), "Book link rendered");
+  Check(BookLinkPosition(tab, link->target) == tab.document.headings[5].position, "Book link position");
+  Check(BookLinkPosition(tab, u"#epub-999") == -1 && BookLinkPosition(tab, u"#a-table") == -1, "Not a book link");
+
+  tab.collapsed.clear();
+  RenderOptions zoomed;
+  zoomed.zoomPercent = 150;
+  Refresh(tab, false, zoomed);
+  Check(tab.renderZoom == 150 && tab.document.headings.size() == 6 && tab.collapsed.empty() &&
+    tab.document.pictures[1].emPoints == 18, "Re-render keeps the contents and the reader's folding");
+  Settings settings;
+  WriteSession(settings, model, ViewState{});
+  TabModel restored;
+  RestoreTabs(settings, restored);
+  Check(restored.tabs[0].epub && restored.tabs[0].folded, "Folded state saved");
+  Refresh(restored.tabs[0], false, RenderOptions{});
+  Check(restored.tabs[0].collapsed.empty(), "A saved book is not folded again");
+
+  const auto action = ClassifyLink(u"other.epub", book);
+  Check(action.kind == LinkKind::Markdown && action.path == scratch.Path() / "other.epub", "EPUB link opens a tab");
+  Write(scratch.Path() / "bad.epub", "not a zip");
+  model.Add(scratch.Path() / "bad.epub");
+  bool failed = false;
+  try {
+    Refresh(model.tabs[1], false, RenderOptions{});
+  } catch (const std::runtime_error& error) {
+    failed = std::string(error.what()) == "This is not an EPUB book.";
+  }
+  Check(failed && !model.tabs[1].loaded, "Broken book reported");
 }
 
 /*****************************************************************************
@@ -334,6 +416,57 @@ void TestLayout() {
   Check(SnapScale(104) == 100 && SnapScale(105) == 110 && SnapScale(0) == 50, "Text size snapping");
 }
 
+/*****************************************************************************
+ * TestHistory
+ *
+ * WinMR's [History]: a closed document keeps its place and its Translate
+ * on Hover, a new one starts with hover off, records go most recently used
+ * first, and past kMaxHistory the oldest closed ones are dropped.
+ *
+ *****************************************************************************/
+void TestHistory() {
+  const macmr::test::ScratchDir scratch("macmr-history");
+  const auto a = scratch.Path() / "a.md";
+  const auto b = scratch.Path() / "b.md";
+  Write(a, "# A\n");
+  Write(b, "# B\n");
+  TabModel model;
+  model.Add(a);
+  Check(!model.tabs[0].hoverTranslate, "Translate on Hover off for a new document");
+  model.tabs[0].scroll = 300;
+  model.tabs[0].hoverTranslate = true;
+  model.tabs[0].collapsed = {u"x"};
+  model.Add(b);
+  Check(model.history.size() == 2 && model.history[0].path.filename() == "b.md", "Opening moves to the top");
+  model.Close(0);
+  Check(model.history[0].path.filename() == "a.md" && model.history[0].scroll == 300, "Closing remembers");
+  model.Add(a);
+  Check(model.tabs[1].scroll == 300 && model.tabs[1].hoverTranslate && model.tabs[1].collapsed.count(u"x"),
+    "Reopening takes the record");
+
+  Settings settings;
+  WriteSession(settings, model, ViewState{});
+  TabModel restored;
+  RestoreTabs(settings, restored);
+  Check(restored.tabs.size() == 2 && !restored.tabs[0].hoverTranslate && restored.tabs[1].hoverTranslate,
+    "Hover restored per document");
+
+  for (size_t i = 0; i < kMaxHistory + 5; ++i) {
+    Tab closed;
+    closed.path = scratch.Path() / ("gone" + std::to_string(i) + ".md");
+    model.Remember(closed);
+  }
+  model.Remember(model.tabs[0], false);
+  const auto listed = [&](const fs::path& path) {
+    return std::any_of(model.history.begin(), model.history.end(),
+      [&](const DocumentRecord& record) { return record.path == path; });
+  };
+  Check(model.history.size() == kMaxHistory && listed(model.tabs[0].path) && listed(model.tabs[1].path),
+    "History capped, open documents kept");
+  Check(!listed(scratch.Path() / "gone0.md") && listed(scratch.Path() / ("gone" + std::to_string(kMaxHistory + 4) + ".md")),
+    "The oldest closed documents go first");
+}
+
 } // namespace
 
 int main() {
@@ -343,8 +476,10 @@ int main() {
     TestRefresh();
     TestLinks();
     TestPdf();
+    TestBook();
+    TestHistory();
     TestLayout();
-    std::cout << "PASS: tab limit, closing, reloading, links, PDF tabs, outline and layout\n";
+    std::cout << "PASS: tab limit, closing, reloading, links, PDF tabs, books, history, outline and layout\n";
   } catch (const std::exception& error) {
     std::cerr << "FAIL: " << error.what() << "\n";
     return 1;
