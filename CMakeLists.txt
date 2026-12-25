@@ -72,6 +72,7 @@ add_library(macmr_core STATIC
     src/core/EpubStyles.cpp
     src/core/Highlight.cpp
     src/core/MdDocument.cpp
+    src/core/PdfTitle.cpp
     src/core/PlainText.cpp
     src/core/Settings.cpp
     src/core/TabBook.cpp
@@ -224,7 +225,7 @@ if(BUILD_TESTING)
         add_test(NAME macmr_readertests COMMAND macmr_readertests)
         set_tests_properties(macmr_readertests PROPERTIES TIMEOUT 30)
     endif()
-    foreach(test_name ConvertTests DictionaryTests DocumentTests EpubTests SettingsTests TabModelTests)
+    foreach(test_name ConvertTests DictionaryTests DocumentTests EpubTests PdfTitleTests SettingsTests TabModelTests)
         string(TOLOWER "${test_name}" test_target)
         add_executable(macmr_${test_target} tests/${test_name}.cpp)
         target_link_libraries(macmr_${test_target} PRIVATE macmr_core)

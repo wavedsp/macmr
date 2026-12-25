@@ -5,6 +5,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <string>
 
 #import <PDFKit/PDFKit.h>
 
@@ -270,6 +271,30 @@ static PDFDocument* PdfBook(int pages)
     return document;
 }
 
+// A one-page PDF with a bookmark "第三章" that lost the byte 09 of U+4E09,
+// and an intact one inside it.
+static std::string DamagedTitlePdf()
+{
+    const char* const objects[] = {
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >>",
+        "<< /Type /Outlines /First 5 0 R /Last 5 0 R /Count 2 >>",
+        "<< /Title <FEFF7B2C4E7AE0> /Parent 4 0 R /First 6 0 R /Last 6 0 R /Count 1 /Dest [3 0 R /Fit] >>",
+        "<< /Title <FEFF8FB97F18> /Parent 5 0 R /Dest [3 0 R /Fit] >>",
+    };
+    std::string pdf = "%PDF-1.4\n";
+    std::string table = "xref\n0 7\n0000000000 65535 f \n";
+    int number = 0;
+    for (const char* object : objects) {
+        const std::string offset = std::to_string(pdf.size());
+        table += std::string(10 - offset.size(), '0') + offset + " 00000 n \n";
+        pdf += std::to_string(++number) + " 0 obj\n" + object + "\nendobj\n";
+    }
+    const std::string start = std::to_string(pdf.size());
+    return pdf + table + "trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n" + start + "\n%%EOF\n";
+}
+
 static void WaitForFind(MmrPdfReader* reader)
 {
     for (int i = 0; i < 200 && reader.searching; ++i) {
@@ -297,6 +322,14 @@ static void CheckPdfCommands(NSWindow* window, NSURL* folder)
     };
     window.contentView = reader.view;
     reader.view.hidden = NO;
+    NSURL* damaged = [folder URLByAppendingPathComponent:@"damaged-title.pdf"];
+    const std::string bytes = DamagedTitlePdf();
+    CheckReader([[NSData dataWithBytes:bytes.data() length:bytes.size()] writeToURL:damaged atomically:YES] &&
+                    [reader openURL:damaged page:0] == nil && reader.outline.count == 2,
+                "PDF with a damaged title opens");
+    CheckReader([reader.outline[0].title isEqualToString:@"第三章"] && [reader.outline[1].title isEqualToString:@"边缘"],
+                "a damaged title is repaired");
+
     CheckReader([reader openURL:book page:0] == nil && reader.pageCount == 6, "book opens");
 
     NSArray<MmrPdfOutlineEntry*>* outline = reader.outline;

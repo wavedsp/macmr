@@ -18,6 +18,7 @@
 
 #import <PDFKit/PDFKit.h>
 
+#include "core/PdfTitle.h"
 #include "core/TabModel.h"
 
 #include <algorithm>
@@ -32,6 +33,29 @@ constexpr CGFloat kMaxFitScale = 2.0;    // fitting the width never zooms past 2
 constexpr CGFloat kPageMargin = 6;       // on every side, so pages are 12 points apart
 constexpr NSInteger kMaxMatches = 5000;  // a search stops there; more is no help to read
 constexpr CGFloat kDragThreshold = 4;    // points the mouse moves before a drag starts
+
+// The outline items below `parent` as they are stored in the PDF.
+std::vector<CGPDFDictionaryRef> OutlineItems(CGPDFDictionaryRef parent)
+{
+    std::vector<CGPDFDictionaryRef> items;
+    CGPDFDictionaryRef item = nullptr;
+    bool more = parent != nullptr && CGPDFDictionaryGetDictionary(parent, "First", &item);
+    while (more && items.size() < core::kMaxContents && std::find(items.begin(), items.end(), item) == items.end()) {
+        items.push_back(item);
+        more = CGPDFDictionaryGetDictionary(item, "Next", &item);
+    }
+    return items;
+}
+
+// The title of an outline item that lost a byte, repaired; empty for others.
+std::u16string RepairedTitle(CGPDFDictionaryRef item)
+{
+    CGPDFStringRef title = nullptr;
+    if (!CGPDFDictionaryGetString(item, "Title", &title)) {
+        return {};
+    }
+    return core::RestoredTitle({reinterpret_cast<const char*>(CGPDFStringGetBytePtr(title)), CGPDFStringGetLength(title)});
+}
 
 } // namespace
 
@@ -568,7 +592,8 @@ constexpr CGFloat kDragThreshold = 4;    // points the mouse moves before a drag
  *
  * The PDF's outline flattened parents first, as the sidebar wants it,
  * stopping at 2000 entries as the Markdown contents does. An entry's place
- * comes from its destination or, failing that, its go-to action.
+ * comes from its destination or, failing that, its go-to action. PDFKit
+ * misreads titles that lost a byte, so those are read from the file itself.
  *
  *****************************************************************************/
 - (void)buildOutline
@@ -578,13 +603,26 @@ constexpr CGFloat kDragThreshold = 4;    // points the mouse moves before a drag
     PDFDocument* document = pdf_.document;
     PDFOutline* root = document.outlineRoot;
     if (root != nil) {
-        [self addChildrenOf:root parent:-1 into:entries];
+        CGPDFDictionaryRef catalog = CGPDFDocumentGetCatalog(document.documentRef);
+        CGPDFDictionaryRef stored = nullptr;
+        if (catalog != nullptr) {
+            CGPDFDictionaryGetDictionary(catalog, "Outlines", &stored);
+        }
+        [self addChildrenOf:root stored:stored parent:-1 into:entries];
     }
     outline_ = entries;
 }
 
-- (void)addChildrenOf:(PDFOutline*)node parent:(NSInteger)parent into:(NSMutableArray<MmrPdfOutlineEntry*>*)entries
+// `stored` is the same node in the file, null when it is not known.
+- (void)addChildrenOf:(PDFOutline*)node
+               stored:(CGPDFDictionaryRef)stored
+               parent:(NSInteger)parent
+                 into:(NSMutableArray<MmrPdfOutlineEntry*>*)entries
 {
+    std::vector<CGPDFDictionaryRef> items = OutlineItems(stored);
+    if (items.size() != node.numberOfChildren) {
+        items.clear();
+    }
     for (NSUInteger i = 0; i < node.numberOfChildren && entries.count < core::kMaxContents; ++i) {
         PDFOutline* child = [node childAtIndex:i];
         if (child == nil) {
@@ -595,7 +633,12 @@ constexpr CGFloat kDragThreshold = 4;    // points the mouse moves before a drag
             destination = static_cast<PDFActionGoTo*>(child.action).destination;
         }
         MmrPdfOutlineEntry* entry = [[MmrPdfOutlineEntry alloc] init];
-        NSString* label = [child.label stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSString* label = child.label;
+        const std::u16string repaired = i < items.size() ? RepairedTitle(items[i]) : std::u16string();
+        if (!repaired.empty()) {
+            label = [NSString stringWithCharacters:reinterpret_cast<const unichar*>(repaired.data()) length:repaired.size()];
+        }
+        label = [label stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         entry.title = label.length != 0 ? label : @"(untitled)";
         entry.parent = parent;
         entry.destination = destination;
@@ -611,7 +654,7 @@ constexpr CGFloat kDragThreshold = 4;    // points the mouse moves before a drag
         [entries addObject:entry];
         places_.push_back(core::PdfPlace{static_cast<long>(entry.page), entry.top});
         if (child.numberOfChildren != 0) {
-            [self addChildrenOf:child parent:index into:entries];
+            [self addChildrenOf:child stored:(i < items.size() ? items[i] : nullptr) parent:index into:entries];
         }
     }
 }
